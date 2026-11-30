@@ -146,6 +146,22 @@ CREATE TABLE IF NOT EXISTS gotg_in (
     slot      TEXT,                           -- when they'd play: '18', '20', 'late', 'any', or NULL (didn't say)
     PRIMARY KEY (day, entry_id, user_id)
 );
+-- Each /steam import: who added games from their own Steam library to which server's catalog, and how it went. The
+-- games carry its id (entries.import_id), so it can be undone. Which Steam account it was isn't kept here.
+CREATE TABLE IF NOT EXISTS steam_imports (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    user_id     INTEGER,                       -- NULL once they left the server
+    user_name   TEXT,
+    started_at  INTEGER NOT NULL,
+    status      TEXT    NOT NULL DEFAULT 'running',  -- 'running' | 'done' | 'stopped' | 'undone'
+    total       INTEGER NOT NULL,              -- games to look up
+    checked     INTEGER NOT NULL DEFAULT 0,
+    added       INTEGER NOT NULL DEFAULT 0,
+    known       INTEGER NOT NULL DEFAULT 0,    -- already in the catalog
+    rejected    INTEGER NOT NULL DEFAULT 0,    -- don't fit the rules
+    failed      INTEGER NOT NULL DEFAULT 0     -- Steam didn't answer
+);
 -- Small bits of bot state, e.g. when it was last online (to catch up on what it missed)
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -205,7 +221,7 @@ COLUMNS = {
     "kind", "key", "url", "title", "description", "image", "developer", "genres", "tags",
     "custom_tags", "categories", "clips", "coop", "multiplayer", "release_date", "release_ts",
     "price_cents", "price_text", "discount_pct", "price_full_text", "discount_ends", "demo_appid", "review_pct", "review_desc", "review_count", "note", "status",
-    "added_by", "added_by_name", "added_at", "channel_id", "message_id",
+    "added_by", "added_by_name", "added_at", "channel_id", "message_id", "import_id",
 }
 
 # Group-wide status of a game. Who is playing it right now is tracked per person (the playing table).
@@ -257,7 +273,8 @@ class Database:
         self.conn.executescript(SCHEMA)
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(entries)")}
         for column, kind in (("demo_appid", "INTEGER"), ("discount_pct", "INTEGER NOT NULL DEFAULT 0"),
-                             ("price_full_text", "TEXT"), ("past_demo_appid", "INTEGER"), ("discount_ends", "INTEGER")):
+                             ("price_full_text", "TEXT"), ("past_demo_appid", "INTEGER"), ("discount_ends", "INTEGER"),
+                             ("import_id", "INTEGER")):  # the /steam import that added it
             if column not in columns:
                 self.conn.execute(f"ALTER TABLE entries ADD COLUMN {column} {kind}")
         # Playing marks used to stay until the person took them off. Which ones the bot set wasn't kept, so all the
@@ -392,6 +409,7 @@ class Database:
         if src["added_at"] < dst["added_at"]:
             for k in ("added_at", "added_by", "added_by_name", "channel_id", "message_id"):
                 fields[k] = src[k]
+            fields["import_id"] = None  # it's the reel poster's game now, so undoing an import leaves it
         if not dst["note"] and src["note"]:
             fields["note"] = src["note"]
         self.update(dst_id, **fields)
@@ -520,9 +538,9 @@ class Database:
         return sorted(games, key=lambda e: -len(e["played_by"]))
 
     def played_progress(self, guild_id: int) -> tuple[int, int]:
-        """(Played games with PLAYERS_NEEDED or more players, all Played games)."""
+        """(Played games with PLAYERS_NEEDED or more players, all Played games), without those from a /steam import."""
         played = self.played_map()
-        games = [e["id"] for e in self.query(guild_id, status="played")]
+        games = [e["id"] for e in self.query(guild_id, status="played") if not e["import_id"]]
         return sum(len(played.get(eid, {}).get("by", ())) >= PLAYERS_NEEDED for eid in games), len(games)
 
     @property
@@ -734,6 +752,67 @@ class Database:
             self._write_quietly("DELETE FROM gotg_in WHERE day = ? AND entry_id = ? AND user_id = ?",
                                 (day, entry_id, user_id))
 
+    # -- /steam import -----------------------------------------------------
+
+    def start_import(self, guild_id: int, user_id: int, user_name: str, total: int, known: int, when: int) -> int:
+        self._write_quietly("INSERT INTO steam_imports (guild_id, user_id, user_name, started_at, total, known) "
+                            "VALUES (?, ?, ?, ?, ?, ?)", (guild_id, user_id, user_name, when, total, known))
+        return self.conn.execute("SELECT MAX(id) FROM steam_imports").fetchone()[0]
+
+    def get_import(self, import_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM steam_imports WHERE id = ?", (import_id,)).fetchone()
+        return dict(row) if row else None
+
+    def imports(self, guild_id: int, user_id: int | None = None) -> list[dict]:
+        """The server's imports (only `user_id`'s, if given), newest first."""
+        rows = self.conn.execute("SELECT * FROM steam_imports WHERE guild_id = ? AND (? IS NULL OR user_id = ?) "
+                                 "ORDER BY id DESC", (guild_id, user_id, user_id))
+        return [dict(r) for r in rows]
+
+    def running_import(self, guild_id: int) -> dict | None:
+        return next((i for i in self.imports(guild_id) if i["status"] == "running"), None)
+
+    def count_import(self, import_id: int, **counts: int):
+        """Add to an import's numbers, e.g. checked=1, added=1."""
+        if not counts or counts.keys() - {"checked", "added", "known", "rejected", "failed"}:
+            raise ValueError(f"unknown counts: {counts.keys()}")
+        self._write_quietly(f"UPDATE steam_imports SET {', '.join(f'{k} = {k} + ?' for k in counts)} WHERE id = ?",
+                            (*counts.values(), import_id))
+
+    def end_import(self, import_id: int, status: str):
+        """Only while it's running: one that was undone in the meantime stays undone."""
+        self._write_quietly("UPDATE steam_imports SET status = ? WHERE id = ? AND status = 'running'",
+                            (status, import_id))
+
+    def stop_unfinished_imports(self) -> int:
+        """At start: imports the bot was still running when it went off. -> how many."""
+        n = self.conn.execute("SELECT COUNT(*) FROM steam_imports WHERE status = 'running'").fetchone()[0]
+        self._write_quietly("UPDATE steam_imports SET status = 'stopped' WHERE status = 'running'")
+        return n
+
+    def undo_import(self, import_id: int, keep_appids=()) -> tuple[int, int]:
+        """Remove the games an import added (and stop it, if it's running), except the ones people have since wanted,
+        rated, played, posted or changed, and `keep_appids` (let in with /allow). -> (removed, kept)."""
+        guild_id = self.get_import(import_id)["guild_id"]
+        touched = {r[0] for table in PERSONAL_TABLES + ("messages",)
+                   for r in self.conn.execute(f"SELECT DISTINCT entry_id FROM {table}")}
+        games = [self._decode(r) for r in self.conn.execute(SELECT + "WHERE e.import_id = ? AND e.guild_id = ?",
+                                                            (import_id, guild_id))]
+        allowed = {f"steam:{a}" for a in keep_appids}
+
+        def used(e):
+            # Played because enough people already had hours in it is nothing anyone did to the game
+            by_hand = e["status"] == "demo" or (e["status"] == "played"
+                                                and len(self.played_by(e["id"])) < PLAYERS_NEEDED)
+            return (e["id"] in touched or e["key"] in allowed or by_hand
+                    or e["clips"] or e["custom_tags"] or e["note"])
+
+        remove = [e["id"] for e in games if not used(e)]
+        with self.conn:
+            self.conn.executemany("DELETE FROM entries WHERE id = ?", [(i,) for i in remove])
+            self.conn.execute("UPDATE steam_imports SET status = 'undone' WHERE id = ?", (import_id,))
+        return len(remove), len(games) - len(remove)
+
     def get_meta(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
@@ -785,6 +864,7 @@ class Database:
                 (guild_id,)))
         for sql in ("SELECT user_id FROM achievements WHERE guild_id = ?",
                     "SELECT added_by FROM entries WHERE guild_id = ? AND added_by IS NOT NULL",
+                    "SELECT user_id FROM steam_imports WHERE guild_id = ? AND user_id IS NOT NULL",
                     "SELECT user_id FROM guild_members WHERE guild_id = ?"):
             ids.update(r[0] for r in self.conn.execute(sql, (guild_id,)))
         ids.update(r[0] for r in self.conn.execute("SELECT user_id FROM steam_accounts"))
@@ -792,7 +872,7 @@ class Database:
 
     def forget_member(self, guild_id: int, user_id: int) -> int:
         """Someone left the server: delete what they did there (wants, playing, ratings, refunds, played answers, time
-        seen playing, #GOTG answers, achievements) and their name on the games they added. The games stay.
+        seen playing, #GOTG answers, achievements) and their name on the games they added and their imports. The games stay.
         -> how many rows changed."""
         in_guild = "entry_id IN (SELECT id FROM entries WHERE guild_id = ?)"
         with self.conn:
@@ -802,6 +882,9 @@ class Database:
                                          (guild_id, user_id)).rowcount
             changed += self.conn.execute("UPDATE entries SET added_by = NULL, added_by_name = NULL "
                                          "WHERE guild_id = ? AND added_by = ?", (guild_id, user_id)).rowcount
+            # The import itself stays without their name, so the server's admins can still undo it
+            changed += self.conn.execute("UPDATE steam_imports SET user_id = NULL, user_name = NULL "
+                                         "WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).rowcount
             self.conn.execute("DELETE FROM guild_meta WHERE guild_id = ? AND key = ?",
                               (guild_id, f"achievement_ping:{user_id}"))
             self.conn.execute("DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))

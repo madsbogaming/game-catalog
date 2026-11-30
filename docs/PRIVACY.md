@@ -1,6 +1,6 @@
 # Privacy policy
 
-*Last updated: 7 November 2026*
+*Last updated: 30 November 2026*
 
 This policy covers the Get on the Game bot (called Game Catalog until 7 November 2026, "the bot") and its catalog page, run by Mads ([madsbogaming](https://github.com/madsbogaming) on GitHub, [mads.ringgaard@live.dk](mailto:mads.ringgaard@live.dk)). It says what the bot keeps about you, why, who else sees it, and how to have it removed.
 
@@ -16,6 +16,7 @@ This policy covers the Get on the Game bot (called Game Catalog until 7 November
 | 🎮 reactions on game posts | Your server's watched channels | They count as "I want to play this" |
 | Which catalog games you play, and for how long | Your Discord activity ("Playing …"), while the bot can see it | Played badges, Recent activity, Steam-free playtime and achievements |
 | Your Steam ID, the games in your Steam library and your hours in them | Only if you sign in to the catalog with Discord and your Discord account has Steam linked. Read from Steam when your game details are public | Played counts, #GOTG picks of games you already own, and achievements |
+| Your Steam imports: which server, when, how many games, and which games in the catalog came from them | Only if you use `/steam import`, which works only with the Steam account from your sign-in. A profile you type is only compared with that account and isn't saved | To add games from your library, show how the import went, limit how often it runs, and undo it |
 | Achievements you've earned | Worked out from the above | To show them on your profile and announce them |
 | Which servers you're in with the bot | Discord | So Steam data only counts in servers you're actually in |
 | Each server's settings (channels, admins, country, time zone) | That server's admins, via `/setup` | So the bot reads and posts in the right places |
@@ -30,7 +31,8 @@ The bot's log file records what happens (for example "Name wants to play Game") 
 
 - **People in your server.** The catalog shows your name, avatar, online status and what you've wanted, played, rated and refunded to everyone who opens it.
 - **Anyone with the catalog's address, for the bot's home server only.** The home server's catalog page can be opened without signing in. Any other server's catalog is shown only to its own signed-in members.
-- **Services the bot relies on.** Discord (everything the bot does goes through Discord), Steam (the bot asks Steam's API for game details and, for people who signed in, their library and hours), Instagram (for previews of posted reels), and the service that makes the catalog reachable from outside (Tailscale Funnel or a Cloudflare tunnel). Each of them has its own privacy policy.
+- **The same people, for games you add with `/steam import`.** They see the games under your name in the catalog, so they can tell that those games are in your Steam library.
+- **Services the bot relies on.** Discord (everything the bot does goes through Discord), Steam (the bot asks Steam's API for game details and, for people who signed in, their library and hours; if you type a custom profile link in `/steam import`, it also asks Steam which account it belongs to), Instagram (for previews of posted reels), and the service that makes the catalog reachable from outside (Tailscale Funnel or a Cloudflare tunnel). Each of them has its own privacy policy.
 
 Nothing is sold, shared for advertising, or given to anyone else.
 
@@ -38,13 +40,14 @@ Nothing is sold, shared for advertising, or given to anyone else.
 
 Everything is stored in one database on the server that runs the bot, rented from Hetzner in the EU. A copy is backed up every night on that server and copied to the operator's private cloud storage (OneDrive), and only the newest 30 copies are kept in each place, so a backup is gone after about a month. Hetzner also keeps copies of the whole server for 7 days.
 
-Data is kept as long as the bot runs for your server. If the bot leaves a server, that server's catalog is kept in case it's added back, but its members stop counting toward anything. If you leave a server, what you did there is deleted within a day: your wants, ratings, refunds, "I played it" answers, the time the bot saw you play, #GOTG answers, achievements, and your name on the games you added (the games themselves stay). Your Steam hours stop counting there. Your other servers keep theirs.
+Data is kept as long as the bot runs for your server. If the bot leaves a server, that server's catalog is kept in case it's added back, but its members stop counting toward anything. If you leave a server, what you did there is deleted within a day: your wants, ratings, refunds, "I played it" answers, the time the bot saw you play, #GOTG answers, achievements, and your name on the games you added and on your Steam imports (the games themselves stay, and so do the imports' numbers without your name, so admins can still undo them). Your Steam hours stop counting there. Your other servers keep theirs.
 
 ## Your choices
 
 - **Don't sign in** to the catalog, and the bot never sees your Steam ID, library or hours.
 - **Turn off activity sharing** in Discord (User Settings → Activity Privacy), and the bot can't see what you play.
 - **Take back** a vote, rating, refund or "I played it" answer at any time in the catalog.
+- **Undo a Steam import** with `/steam undo`. Games someone has since used stay in the catalog, under your name. The import's numbers are kept too.
 - **Ask for a copy of your data, or for it to be deleted**, by emailing [mads.ringgaard@live.dk](mailto:mads.ringgaard@live.dk). Say which Discord account it's about: your Discord username is enough. Requests are handled within 30 days, and deleted data drops out of the backups within about a month after that. Requests about your data go by email, not on GitHub, so they stay private. General questions about the bot can go in its [Discussions on GitHub](https://github.com/madsbogaming/game-catalog/discussions/categories/q-a).
 
 If you're in the EU or EEA, the GDPR gives you these rights (to see, correct and delete your data, and to object), and you can also complain to your national data protection authority. In Denmark that is [Datatilsynet](https://www.datatilsynet.dk/).
