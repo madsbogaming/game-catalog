@@ -1,15 +1,18 @@
 r"""Build the bot's top.gg page (the "Long Description" field) from the catalog's own icons, colours and font.
 
-    .venv\Scripts\python.exe docs\topgg\build.py     # writes description-a.html and description-b.html next to this
+    .venv\Scripts\python.exe docs\topgg\build.py     # writes description.html next to this
 
 How top.gg shows it (read from its page code, 30 November 2026): Markdown with HTML allowed, then DOMPurify.
-<style>, class, inline SVG and data: URIs stay; <script> and <meta> go. So everything is inside the one text: no
-picture is hosted anywhere. (top.gg proxies other pictures, but their address can be read from the proxied link.)
+<style>, class, inline SVG and data: URIs stay; <script> and <meta> go. So our art and font are inside the one text,
+and we host no pictures. (top.gg proxies other pictures, but their address can be read from the proxied link.)
+The real games' covers come straight from Steam's image server, like in the catalog: none are kept in the repo.
 
 - No blank lines: one would end the HTML block, and Markdown would read the rest.
 - top.gg sets `white-space: break-spaces` on everything in the description, so `.gotg.gotg *` sets it back.
 - The column is 896px wide in a 1440px window, 568px in 1024px and 351px on a phone: sizes follow the column.
-- Every person, server, game and number in the previews is made up, and the game covers are drawn here.
+- The catalog and #GOTG previews show real games (REAL). Their prices, reviews and tags are what Steam said on
+  30 November 2026 (euro prices from its German store). Never give them made-up ratings.
+- Every person in the previews, and what they want, own or played, is made up. The other covers are drawn here.
 """
 
 import base64
@@ -44,7 +47,7 @@ def pad(x, y, scale, turn=0, body="#5865f2", keys="#fff", opacity=1) -> str:
             f'stroke-linecap="round"/>{dots}</g>')
 
 
-# Covers for the made-up games, 460 x 215 like Steam's
+# Covers drawn for the hero and tiles, 460 x 215 like Steam's
 COVERS = {
     "soup": ('<rect width="460" height="215" fill="#d9622b"/><circle cx="375" cy="50" r="90" fill="#e8843f"/>'
              '<path d="M0 148q38-22 77 0t77 0 77 0 77 0 77 0 77 0v67H0z" fill="#f2a93b"/>'
@@ -81,8 +84,19 @@ COVERS = {
 }
 
 
-def cover(name: str) -> str:
-    return f'<svg class="gotg-cov" viewBox="0 0 460 215" preserveAspectRatio="xMidYMid slice" aria-hidden="true">{COVERS[name]}</svg>'
+# The real games in the previews: their name and cover on Steam
+STEAM = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/"
+REAL = {
+    "peak": ("PEAK", "3527290/31bac6b2eccf09b368f5e95ce510bae2baf3cfcd/header.jpg?t=1792684718"),
+    "drg": ("Deep Rock Galactic", "548430/37b58a6c4816ee60b0ca97cb6724d6e904c58c41/header.jpg?t=1794917410"),
+    "lethal": ("Lethal Company", "1966720/header.jpg?t=1775380053"),
+    "valheim": ("Valheim", "892970/df65cafab20dae97a243c7cc988e8bf959e4b906/header.jpg?t=1791544831"),
+}
+
+
+def cover(game: str) -> str:
+    title, path = REAL[game]
+    return f'<img class="gotg-cov" src="{STEAM}{path}" alt="{title} cover">'
 
 
 def art_card(x, y, turn, name) -> str:
@@ -150,18 +164,17 @@ TILES = (("catalog", "Shared catalog", "Every link in one place"),
 FACES = {"N": "#5865f2", "P": "#b05fc4", "J": "#d9622b", "B": "#2b7a78", "M": "#a8762a"}
 
 
-def av(letter: str, status: str = "") -> str:
-    dot = f'<span class="gotg-dot" style="background:{status}"></span>' if status else ""
-    return f'<span class="gotg-av" style="background:{FACES[letter]}">{letter}{dot}</span>'
+def av(letter: str) -> str:
+    return f'<span class="gotg-av" style="background:{FACES[letter]}">{letter}</span>'
 
 
-def game_card(art, title, badge, rating, price, review, mode, tags, people, want) -> str:
-    return ('<div class="gotg-card"><div class="gotg-img">' + cover(art)
-            + (f'<span class="gotg-badge">{badge}</span>' if badge else "")
-            + (f'<span class="gotg-rating">{icon("star")}{rating}</span>' if rating else "") + '</div><div class="gotg-body">'
-            f'<div class="gotg-title">{title}</div><div class="gotg-meta">{price}<span class="gotg-rev">{review}</span></div>'
+def game_card(game, badge, price, review, mode, tags, people, want, rate=False) -> str:
+    return ('<div class="gotg-card"><div class="gotg-img">' + cover(game)
+            + (f'<span class="gotg-badge">{badge}</span>' if badge else "") + '</div><div class="gotg-body">'
+            f'<div class="gotg-title">{REAL[game][0]}</div><div class="gotg-meta">{price}<span class="gotg-rev">{review}</span></div>'
             f'<div class="gotg-meta"><span>{mode}</span></div>'
             f'<div class="gotg-chips">{"".join(f"<span>{t}</span>" for t in tags)}</div>'
+            + (f'<div class="gotg-rate">Your rating <span>{icon("star") * 5}</span></div>' if rate else "") +
             f'<div class="gotg-people">{"".join(f"<span class=gotg-pp>{label}{faces}</span>" for label, faces in people)}</div>'
             + (f'<div class="gotg-btn gotg-on">{icon("check")}You want to play</div>' if want
                else f'<div class="gotg-btn gotg-off">{icon("plus")}I want to play</div>') + "</div></div>").replace(
@@ -169,55 +182,37 @@ def game_card(art, title, badge, rating, price, review, mode, tags, people, want
 
 
 def catalog_preview() -> str:
-    cards = (game_card("soup", "Soup Submarine", "", "", '<b class="gotg-price">9,99€</b>', "94% Very Positive",
-                       icon("users") + "Co-op", ("Cooking", "Funny"),
+    cards = (game_card("peak", "", '<b class="gotg-price">7,49€</b>', "95% Overwhelmingly Positive",
+                       icon("users") + "Co-op", ("Adventure", "Physics"),
                        (("Added", av("P")), ("Wants", av("N") + av("J") + av("M"))), True)
-             + game_card("turnip", "Turbo Turnips", "Played", "4.3 · 3", '<b class="gotg-price">Free</b>',
-                         "82% Very Positive", icon("users-group") + "Multiplayer", ("Racing", "Party"),
-                         (("Added", av("B")), ("Played", av("B") + av("P") + av("M"))), False))
-    return ('<div class="gotg-shot" role="img" aria-label="The catalog: two example games with their price, reviews, '
-            'who wants or played them, and an I want to play button">'
+             + game_card("drg", "Played", '<b class="gotg-price">29,99€</b>', "97% Overwhelmingly Positive",
+                         icon("users") + "Co-op", ("Dwarves", "FPS"),
+                         (("Added", av("B")), ("Played", av("B") + av("P") + av("M"))), False, rate=True))
+    return ('<div class="gotg-shot" role="img" aria-label="The catalog: PEAK and Deep Rock Galactic with their price, '
+            'reviews, who wants or played them, and an I want to play button">'
             f'<div class="gotg-pills"><span>{icon("flame")}Most wanted</span><span>{icon("tags")}All genres &amp; tags</span></div>'
             f'<div class="gotg-cards">{cards}</div></div>')
 
 
 def gotg_preview() -> str:
-    def box(colour, art, title, small, extra=""):
-        return (f'<div class="gotg-box" style="border-left-color:{colour}"><div><div class="gotg-link">{title}</div>'
-                f'<div class="gotg-small">{small}</div>{extra}</div>{cover(art)}</div>')
+    def box(colour, game, small, extra=""):
+        return (f'<div class="gotg-box" style="border-left-color:{colour}"><div><div class="gotg-link">{REAL[game][0]}</div>'
+                f'<div class="gotg-small">{small}</div>{extra}</div>{cover(game)}</div>')
 
     def at(*names):
         return " ".join(f'<span class="gotg-at">@{n}</span>' for n in names)
-    return ('<div class="gotg-shot gotg-chat" role="img" aria-label="The daily #GOTG post: one example game is on tonight '
-            'with 3 people in, one has 1 person in and one has nobody in yet">'
+    return ('<div class="gotg-shot gotg-chat" role="img" aria-label="The daily #GOTG post: Deep Rock Galactic is on tonight '
+            'with 3 people in, Lethal Company has 1 person in and Valheim has nobody in yet">'
             '<div class="gotg-post-title">Get on the Game #GOTG</div>'
             "<div class=\"gotg-say\">Who's up for a game tonight?</div>"
             '<div class="gotg-group">Already in your libraries</div>'
-            + box("#23a55a", "turnip", "Turbo Turnips", "4 of you own it · Multiplayer · our rating 4.3",
+            + box("#23a55a", "drg", "4 of you own it · Co-op",
                   f'<div class="gotg-in"><b>On tonight</b>, 3 in: {at("Nova", "Pixel", "Juno")} · around 20</div>')
-            + box("#5865f2", "light", "Lighthouse Panic", "3 of you own it · Co-op", f'<div class="gotg-in">1 in: {at("Mango")}</div>')
+            + box("#5865f2", "lethal", "3 of you own it · Co-op", f'<div class="gotg-in">1 in: {at("Mango")}</div>')
             + '<div class="gotg-group">Worth buying</div>'
-            + box("#4e5058", "goblin", "Goblin Moving Day", "4,49€ (−70%) · Co-op · 4 want to play")
+            + box("#4e5058", "valheim", "29,99€ · Co-op · 94% on Steam · 4 want to play")
             + '<div class="gotg-row"><span class="gotg-cta gotg-green">I\'m in…</span>'
             '<span class="gotg-cta">Open the catalog</span></div></div>')
-
-
-def ping_preview() -> str:
-    rows = "".join(f'<div class="gotg-pick"><span class="gotg-tick">{icon("check")}</span>{av(name[0], colour)}{name}</div>'
-                   for name, colour in (("Nova", "#23a55a"), ("Juno", "#f0b232"), ("Mango", "#23a55a")))
-    return ('<div class="gotg-shot" role="img" aria-label="Ping to play: three example people ticked, each with their '
-            'Discord status, and a Ping 3 people button"><div class="gotg-say">Ping to play <b>Soup Submarine</b></div>'
-            f'<div class="gotg-list">{rows}</div><div class="gotg-row gotg-end"><span class="gotg-cta">{icon("speakerphone")}'
-            'Ping 3 people</span></div></div>')
-
-
-def badges_preview() -> str:
-    badges = "".join(f'<div class="gotg-ach"><span class="gotg-medal" style="color:{c}">{icon(i)}</span>{name}</div>'
-                     for i, name, c in (("playlist-add", "Explorer", "#f0b232"), ("users-group", "Friendslopper", "#b8c0cc"),
-                                        ("hourglass", "Gamer", "#c47f3a"), ("coin", "Big spender", "#b8c0cc"),
-                                        ("receipt-refund", "First refund", "#c47f3a"), ("help-circle", "Secret", "#80848e")))
-    return ('<div class="gotg-shot" role="img" aria-label="Six achievement badges: Explorer, Friendslopper, Gamer, '
-            f'Big spender, First refund and a secret one"><div class="gotg-badges">{badges}</div></div>')
 
 
 def panel(preview: str, heading: str, text: str) -> str:
@@ -258,14 +253,15 @@ CSS = """
 .gotg .gotg-cards{display:grid;flex:1;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .gotg .gotg-card{display:flex;flex-direction:column;min-width:0;overflow:hidden;border:1px solid #2d2f35;border-radius:12px;background:#1f2125}
 .gotg .gotg-img{position:relative}
-.gotg .gotg-cov{display:block;width:100%;height:auto;aspect-ratio:460/215}
+.gotg .gotg-cov{display:block;width:100%;height:auto;aspect-ratio:460/215;object-fit:cover;background:#2b2d31}
 .gotg .gotg-badge{position:absolute;top:6px;right:6px;padding:2px 7px;border-radius:999px;background:#1a7f45;color:#fff;font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
-.gotg .gotg-rating{position:absolute;left:6px;bottom:6px;display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;background:#111214;color:#fff;font-size:10px;font-weight:700}
-.gotg .gotg-rating .gotg-i{color:#f0b232;fill:#f0b232}
 .gotg .gotg-body{display:flex;flex:1;flex-direction:column;gap:6px;padding:9px 10px 10px}
 .gotg .gotg-title{color:#fff;font-size:14px;font-weight:650;line-height:1.25}
 .gotg .gotg-meta{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;color:#a5a7b0;font-size:12px}
 .gotg .gotg-meta>span{display:inline-flex;align-items:center;gap:5px}
+.gotg .gotg-rate{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;color:#a5a7b0;font-size:12px}
+.gotg .gotg-rate span{display:inline-flex;gap:2px}
+.gotg .gotg-rate .gotg-i{width:15px;height:15px;color:#858993}
 .gotg .gotg-price{color:#fff;font-size:14px;text-decoration:underline 2px #8d96ff;text-underline-offset:3px}
 .gotg .gotg-meta>.gotg-rev{color:#66c0f4;font-weight:600}
 .gotg .gotg-chips,.gotg .gotg-people{display:flex;flex-wrap:wrap;gap:4px}
@@ -288,19 +284,8 @@ CSS = """
 .gotg .gotg-in{margin-top:3px;font-size:12px}
 .gotg .gotg-at{padding:0 3px;border-radius:3px;background:#3c4270;color:#dfe2ff;white-space:nowrap}
 .gotg .gotg-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
-.gotg .gotg-end{justify-content:flex-end;margin-top:auto;padding-top:10px}
 .gotg .gotg-cta{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:6px;background:#5865f2;color:#fff;font-size:13px;font-weight:600}
 .gotg .gotg-green{background:#1f8048}
-.gotg .gotg-list{display:grid;gap:4px;margin-top:10px;padding:8px;border-radius:8px;background:#292c44}
-.gotg .gotg-pick{display:flex;align-items:center;gap:9px;padding:5px 4px;font-size:13px}
-.gotg .gotg-pick .gotg-av{width:24px;height:24px}
-.gotg .gotg-dot{position:absolute;right:-2px;bottom:-2px;width:9px;height:9px;border-radius:50%;box-shadow:0 0 0 2px #292c44}
-.gotg .gotg-tick{display:inline-grid;place-items:center;width:16px;height:16px;border:1px solid #ececef;border-radius:4px}
-.gotg .gotg-tick .gotg-i{width:12px;height:12px;color:#ececef}
-.gotg .gotg-badges{display:grid;flex:1;grid-template-columns:repeat(3,minmax(0,1fr));align-content:center;gap:14px 6px}
-.gotg .gotg-ach{display:grid;justify-items:center;gap:6px;font-size:12px;text-align:center}
-.gotg .gotg-medal{display:grid;place-items:center;width:48px;height:48px;border:3px solid;border-radius:50%;background:#2b2d31}
-.gotg .gotg-medal .gotg-i{width:24px;height:24px;color:inherit}
 .gotg .gotg-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin:18px 0 0;padding:0;list-style:none}
 .gotg .gotg-step{display:grid;grid-template-columns:34px minmax(0,1fr);align-items:start;gap:12px;margin:0}
 .gotg .gotg-num{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:#5865f2;color:#fff;font-family:"GOTG Lilita",system-ui,sans-serif;font-size:18px;line-height:1}
@@ -329,15 +314,11 @@ CSS = """
 """
 
 
-def page(full: bool) -> str:
+def page() -> str:
     tiles = "".join(f'<div class="gotg-tile">{tile_art(art)}<div><div class="gotg-name">{name.replace("&", "&amp;")}</div>'
                     f'<div class="gotg-cap">{cap}</div></div></div>' for art, name, cap in TILES)
     steps = "".join(f'<li class="gotg-step"><span class="gotg-num" aria-hidden="true">{n}</span><div><div class="gotg-name">{name}</div>'
                     f'<div class="gotg-cap">{text}</div></div></li>' for n, (name, text) in enumerate(STEPS, 1))
-    more = ('<div class="gotg-duo">'
-            + panel(ping_preview(), "Get the squad together", "See who's online and ping everyone who wants a game.")
-            + panel(badges_preview(), "Earn achievements", "For adding games, playing together and more. Some are secret.")
-            + "</div>\n") if full else ""
     body = (
         '<div class="gotg">\n<style>' + CSS.replace("%FONT%", FONT).strip() + "</style>\n"
         '<div class="gotg-in-all">\n'
@@ -352,18 +333,18 @@ def page(full: bool) -> str:
                 "Discord. Can't decide? <b>/random</b> picks one.")
         + panel(gotg_preview(), "Tonight's game, sorted", "Say when you're in. Once 3 of you are in on the same game, it's "
                 "on, and the bot pings the others who have it or want it.")
-        + "</div>\n" + more +
+        + "</div>\n"
         '<section class="gotg-panel"><h3 class="gotg-h">Set up in a minute</h3><p class="gotg-sub">Free, and you can '
         'change it later with <b>/setup form</b>.</p>'
         f'<ol class="gotg-steps">{steps}</ol>'
         '<p class="gotg-privacy">The bot reads messages only in the channels your admins pick. From those, it keeps game '
-        "links and message IDs, never your text.</p></section>\n</div>\n</div>\n")
+        "links and message IDs, never your text. Game names and covers belong to their owners.</p></section>\n</div>\n</div>\n")
     assert "\n\n" not in body, "a blank line would end the HTML block"
     return body
 
 
 if __name__ == "__main__":
-    for name, full in (("description-a.html", False), ("description-b.html", True)):
-        with open(os.path.join(HERE, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(page(full))
-        print(name, f"{len(page(full)):,} characters")
+    text = page()
+    with open(os.path.join(HERE, "description.html"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print("description.html", f"{len(text):,} characters")
