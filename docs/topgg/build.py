@@ -10,9 +10,11 @@ The real games' covers come straight from Steam's image server, like in the cata
 - No blank lines: one would end the HTML block, and Markdown would read the rest.
 - top.gg sets `white-space: break-spaces` on everything in the description, so `.gotg.gotg *` sets it back.
 - The column is 896px wide in a 1440px window, 568px in 1024px and 351px on a phone: sizes follow the column.
-- The catalog and #GOTG previews show real games (REAL). Their prices, reviews and tags are what Steam said on
+- Every game shown is real (REAL). Their prices, reviews and tags are what Steam said on
   30 November 2026 (euro prices from its German store). Never give them made-up ratings.
-- Every person in the previews, and what they want, own or played, is made up. The other covers are drawn here.
+- Every person in the previews, and what they want, own or played, is made up.
+- Covers are <img>, never <image> in an SVG: top.gg's proxy only handles <img>, so visitors would load the others
+  straight from Steam.
 """
 
 import base64
@@ -47,43 +49,6 @@ def pad(x, y, scale, turn=0, body="#5865f2", keys="#fff", opacity=1) -> str:
             f'stroke-linecap="round"/>{dots}</g>')
 
 
-# Covers drawn for the hero and tiles, 460 x 215 like Steam's
-COVERS = {
-    "soup": ('<rect width="460" height="215" fill="#d9622b"/><circle cx="375" cy="50" r="90" fill="#e8843f"/>'
-             '<path d="M0 148q38-22 77 0t77 0 77 0 77 0 77 0 77 0v67H0z" fill="#f2a93b"/>'
-             '<path d="M232 62V34h26" fill="none" stroke="#fff3d6" stroke-width="10" stroke-linecap="round" '
-             'stroke-linejoin="round"/><rect x="196" y="58" width="68" height="42" rx="12" fill="#ffd45c"/>'
-             '<ellipse cx="225" cy="125" rx="112" ry="46" fill="#ffd45c"/><path d="M118 125l-34-28v56z" fill="#e0a92c"/>'
-             '<g fill="#39405c" stroke="#fff3d6" stroke-width="6"><circle cx="180" cy="122" r="14"/>'
-             '<circle cx="228" cy="122" r="14"/><circle cx="276" cy="122" r="14"/></g>'
-             '<path d="M0 172q38-20 77 0t77 0 77 0 77 0 77 0 77 0v43H0z" fill="#c24d1e"/>'),
-    "turnip": ('<rect width="460" height="215" fill="#2b7a78"/><path d="M0 160h460v55H0z" fill="#1d4f55"/>'
-               '<path d="M24 60h96M4 92h92M36 124h66" stroke="#7fd1c7" stroke-width="9" stroke-linecap="round"/>'
-               '<path d="M245 52q-34-44-52-30 2 26 52 34M245 52q4-50 30-46 12 24-24 50" fill="#8bd450"/>'
-               '<path d="M160 104q0-54 88-54t88 54q0 60-88 66-88-6-88-66z" fill="#f7f0fa"/>'
-               '<path d="M160 100q0-50 88-50t88 50q-40 22-88 22t-88-22z" fill="#b05fc4"/>'
-               '<g fill="#23262e"><circle cx="262" cy="112" r="8"/><circle cx="304" cy="110" r="8"/>'
-               '<circle cx="196" cy="170" r="25"/><circle cx="300" cy="170" r="25"/></g>'
-               '<g fill="#c9ccd6"><circle cx="196" cy="170" r="9"/><circle cx="300" cy="170" r="9"/></g>'),
-    "goblin": ('<rect width="460" height="215" fill="#4c3f91"/><circle cx="230" cy="120" r="128" fill="#5d4fae"/>'
-               '<path d="M182 92l-40-34 4 56zM278 92l40-34-4 56z" fill="#e08a3c"/>'
-               '<rect x="172" y="38" width="116" height="112" rx="40" fill="#f2a04e"/>'
-               '<path d="M172 70q0-44 58-44t58 44z" fill="#2f9fd0"/><path d="M160 66h140v12H160z" fill="#1f7fae"/>'
-               '<g fill="#23262e"><circle cx="208" cy="95" r="7"/><circle cx="252" cy="95" r="7"/></g>'
-               '<path d="M206 112h48" stroke="#8a4a1c" stroke-width="6" stroke-linecap="round"/>'
-               '<path d="M211 112l6-14 6 14zM237 112l6-14 6 14z" fill="#fff"/>'
-               '<rect x="142" y="130" width="176" height="85" fill="#c98f52"/>'
-               '<path d="M142 130h176v16H142z" fill="#b27a40"/><path d="M216 130h28v38h-28z" fill="#ecd2a6"/>'
-               '<g fill="#f2a04e"><circle cx="150" cy="162" r="15"/><circle cx="310" cy="162" r="15"/></g>'),
-    "light": ('<rect width="460" height="215" fill="#172246"/><circle cx="70" cy="48" r="20" fill="#f4ecc8"/>'
-              '<path d="M240 58L460 8v104z" fill="#ffe08a" opacity=".75"/>'
-              '<path d="M0 176q58-22 115 0t115 0 115 0 115 0v39H0z" fill="#31508f"/>'
-              '<path d="M168 190q14-38 62-38t62 38z" fill="#0f1730"/><path d="M212 72h36l12 92h-60z" fill="#f3f3f7"/>'
-              '<path d="M208.500 99h43l3.500 27h-50z" fill="#e0483e"/><path d="M204 46h52v28h-52z" fill="#ffe08a"/>'
-              '<path d="M200 46l30-24 30 24z" fill="#e0483e"/>'),
-}
-
-
 # The real games in the previews: their name and cover on Steam
 STEAM = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/"
 REAL = {
@@ -99,30 +64,33 @@ def cover(game: str) -> str:
     return f'<img class="gotg-cov" src="{STEAM}{path}" alt="{title} cover">'
 
 
-def art_card(x, y, turn, name) -> str:
-    """A small catalog card for the drawings: a cover with lines of text under it, 120 x 112."""
-    return (f'<g transform="translate({x} {y}) rotate({turn})"><rect width="120" height="112" rx="10" fill="#1f2125" '
-            f'stroke="#3a3d45" stroke-width="1.500"/><svg x="5" y="5" width="110" height="51" viewBox="0 0 460 215">{COVERS[name]}</svg>'
-            '<rect x="10" y="66" width="72" height="8" rx="4" fill="#ececef"/><rect x="10" y="80" width="46" height="6" rx="3" '
-            'fill="#5d6069"/><rect x="10" y="93" width="100" height="11" rx="5.500" fill="#5865f2"/></g>')
+def art_card(game, x, y, width, turn, box) -> str:
+    """A small catalog card with a real cover for the drawings, placed in a `box` (width, height) like in an SVG."""
+    return (f'<div class="gotg-mini" style="left:{x / box[0]:.2%};top:{y / box[1]:.2%};width:{width / box[0]:.2%};'
+            f'transform:rotate({turn}deg)"><svg viewBox="0 0 120 112" aria-hidden="true"><rect x=".75" y=".75" width="118.5" '
+            'height="110.5" rx="10" fill="#1f2125" stroke="#3a3d45" stroke-width="1.5"/><rect x="10" y="66" width="72" '
+            'height="8" rx="4" fill="#ececef"/><rect x="10" y="80" width="46" height="6" rx="3" fill="#5d6069"/>'
+            '<rect x="10" y="93" width="100" height="11" rx="5.5" fill="#5865f2"/></svg>'
+            f'<img src="{STEAM}{REAL[game][1]}" alt=""></div>')
 
 
 def hero_art() -> str:
-    star = "M12 17.75l-6.172 3.245l1.179-6.873l-5-4.867l6.900-1l3.086-6.253l3.086 6.253l6.900 1l-5 4.867l1.179 6.873z"
+    box = (360, 260)
+    svg = '<svg class="gotg-layer" viewBox="0 0 360 260" aria-hidden="true"'
     return (
-        '<svg class="gotg-hero-art" viewBox="0 0 360 260" role="img" aria-label="A game controller between catalog cards">'
-        + pad(22, 26, .2, -14, "#8d96ff", "#1b1d2e", .3) + pad(306, 18, .22, 12, "#8d96ff", "#1b1d2e", .3)
-        + pad(312, 206, .18, -10, "#8d96ff", "#1b1d2e", .3) + pad(10, 206, .16, 10, "#8d96ff", "#1b1d2e", .3)
-        + art_card(22, 82, -10, "soup") + art_card(220, 62, 10, "light")
-        + '<rect x="112" y="54" width="136" height="136" rx="32" fill="#fff"/>' + pad(140, 91, .5)
-        # "5 want to play" and a rating, like the pills on the cards
-        + '<g font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="13" font-weight="700">'
-        '<rect x="40" y="200" width="132" height="30" rx="15" fill="#292c44" stroke="#4752c4"/>'
-        f'<g transform="translate(51 206) scale(.75)" fill="#8d96ff">{ICONS["heart"]}</g>'
-        '<text x="76" y="220" fill="#ececef">5 want to play</text>'
-        '<rect x="226" y="192" width="78" height="30" rx="15" fill="#111214" stroke="#3a3d45"/>'
-        f'<path transform="translate(236 198) scale(.75)" d="{star}" fill="#f0b232"/>'
-        '<text x="261" y="212" fill="#fff">4.7 · 3</text></g></svg>')
+        '<div class="gotg-art gotg-hero-art" role="img" aria-label="A game controller between two catalog cards">'
+        + svg + ">" + pad(22, 26, .2, -14, "#8d96ff", "#1b1d2e", .3) + pad(306, 18, .22, 12, "#8d96ff", "#1b1d2e", .3)
+        + pad(329, 214, .16, -10, "#8d96ff", "#1b1d2e", .3) + pad(6, 212, .16, 10, "#8d96ff", "#1b1d2e", .3) + "</svg>"
+        + art_card("peak", 22, 82, 120, -10, box) + art_card("valheim", 220, 62, 120, 10, box)
+        # The logo, on the cards' grey, and two pills like the catalog's
+        + svg + ' font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="13" font-weight="700">'
+        '<rect x="112" y="54" width="136" height="136" rx="32" fill="#1f2125" stroke="#3a3d45" stroke-width="1.5"/>'
+        + pad(140, 91, .5) +
+        '<rect x="40" y="202" width="132" height="30" rx="15" fill="#292c44" stroke="#4752c4"/>'
+        f'<g transform="translate(51 208) scale(.75)" fill="#8d96ff">{ICONS["heart"]}</g>'
+        '<text x="76" y="222" fill="#ececef">5 want to play</text>'
+        '<rect x="190" y="202" width="128" height="30" rx="15" fill="#111214" stroke="#3a3d45"/>'
+        '<circle cx="206" cy="217" r="4.5" fill="#23a55a"/><text x="218" y="222" fill="#fff">3 playing now</text></svg></div>')
 
 
 def face(x, y, letter, fill, status=None) -> str:
@@ -132,12 +100,15 @@ def face(x, y, letter, fill, status=None) -> str:
 
 
 def tile_art(name: str) -> str:
+    if name == "catalog":
+        box = (128, 80)
+        return ('<div class="gotg-art gotg-tile-art" aria-hidden="true">' + art_card("drg", 10, 17, 60, -9, box)
+                + art_card("lethal", 63, 9, 60, 9, box) + art_card("peak", 34, 13, 60, 0, box) + "</div>")
+
     def strokes(i, x, y, s, colour, fill="none"):
         return (f'<g transform="translate({x} {y}) scale({s})" fill="{fill}" stroke="{colour}" stroke-width="2" '
                 f'stroke-linecap="round" stroke-linejoin="round">{ICONS[i]}</g>')
     art = {
-        "catalog": ('<g transform="translate(4 8) scale(.5)">' + art_card(12, 18, -9, "goblin") + art_card(118, 2, 9, "turnip")
-                    + art_card(60, 12, 0, "soup") + "</g>"),
         "wants": ('<rect x="8" y="22" width="112" height="34" rx="17" fill="#5865f2"/>' + strokes("heart", 22, 28, .95, "#fff", "#fff")
                   + '<text x="56" y="44" fill="#fff">+1</text>' + strokes("star", 84, 29, .85, "#f0b232", "#f0b232")),
         "ping": (face(24, 40, "N", "#5865f2", "#23a55a") + face(64, 40, "P", "#b05fc4", "#23a55a")
@@ -238,10 +209,15 @@ CSS = """
 .gotg .gotg-hero-h{font-size:40px;line-height:1.1}
 .gotg .gotg-hero-h span{display:block;color:#8d96ff}
 .gotg .gotg-hero .gotg-sub{margin-top:14px;font-size:16px}
-.gotg .gotg-hero-art{display:block;width:100%;height:auto}
+.gotg .gotg-art{position:relative}
+.gotg .gotg-hero-art{width:100%;aspect-ratio:360/260}
+.gotg .gotg-layer{position:absolute;inset:0;display:block;width:100%;height:100%}
+.gotg .gotg-mini{position:absolute;transform-origin:0 0}
+.gotg .gotg-mini svg{display:block;width:100%;height:auto}
+.gotg .gotg-mini img{position:absolute;left:4.2%;top:4.5%;display:block;width:91.6%;height:46%;border-radius:4px;object-fit:cover;background:#2b2d31}
 .gotg .gotg-tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:18px}
 .gotg .gotg-tile{min-width:0;padding:14px 8px;border:1px solid #2d2f35;border-radius:12px;background:#101114;text-align:center}
-.gotg .gotg-tile-art{display:block;width:100%;max-width:128px;height:auto;margin:0 auto 10px}
+.gotg .gotg-tile-art{display:block;width:100%;max-width:128px;height:auto;aspect-ratio:128/80;margin:0 auto 10px}
 .gotg .gotg-name{color:#fff;font-size:14px;font-weight:700;line-height:1.3}
 .gotg .gotg-cap{margin-top:2px;color:#a5a7b0;font-size:12px;line-height:1.35}
 .gotg .gotg-duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
