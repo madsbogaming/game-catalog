@@ -477,6 +477,8 @@ class GameBot(commands.Bot):
         self.settings = Settings(self.db, DEFAULTS, self.channel_guild)  # each server's channels and admins
         self._titles: dict[int, tuple[float, dict[str, int]]] = {}  # guild -> (built at, normalized title -> entry id)
         self._imports: dict[int, asyncio.Task] = {}  # running /steam imports, by import id
+        # The private reply to each "Ask an admin" press, so the answer can go there (only while the bot runs)
+        self._request_replies: dict[int, discord.Interaction] = {}
         self._catching_up = False
         self._connected = False  # to Discord right now (the heartbeat only counts that time as "online")
         self._last_uptime_ping = 0.0
@@ -2496,8 +2498,46 @@ def decide_request(guild_id: int, admin_id: int, admin_name: str, admin: bool, i
     if bot.db.decide_import(import_id, approve, admin_id, admin_name):
         log.info("%s %s /steam import %d in %s", admin_name, "approved" if approve else "declined", import_id, guild_id)
         if approve:
-            bot.run_in_background(import_id)
+            reply = live_reply(import_id)  # the person's reply shows the progress, while it still can
+            bot.run_in_background(import_id, import_progress(reply) if reply else None)
     return True, request_text(bot.db.get_import(import_id))
+
+
+def live_reply(import_id: int) -> discord.Interaction | None:
+    """The private reply to the person's "Ask an admin" press, while Discord still lets it be changed."""
+    reply = bot._request_replies.get(import_id)
+    return reply if reply and not reply.is_expired() else None
+
+
+def answer_text(imp: dict, guild_name: str) -> str:
+    """The DM telling the person an admin's answer to their request."""
+    where = discord.utils.escape_markdown(guild_name)
+    if imp["status"] == "declined":
+        return f"Your Steam import in **{where}** was {by_admin(imp, 'declined').strip() or 'declined.'} Nothing was added."
+    return (f"Your Steam import in **{where}** was {by_admin(imp, 'approved').strip() or 'approved.'} Adding games now. "
+            f"Run `/steam import` in **{where}** to see how far it is.")
+
+
+async def tell_requester(import_id: int):
+    """An admin just answered: show it in the person's private reply if that can still be changed, or else DM them.
+    Nobody else sees either. With DMs closed they can still find out with /steam import."""
+    imp = bot.db.get_import(import_id)
+    reply = live_reply(import_id)
+    bot._request_replies.pop(import_id, None)
+    if not imp or not imp["user_id"]:
+        return
+    if reply:
+        try:
+            return await reply.edit_original_response(content=bot.command_refs(import_text(imp)), view=import_view(imp))
+        except discord.HTTPException:
+            pass  # dismissed or gone: a DM it is
+    guild = bot.get_guild(imp["guild_id"])
+    try:
+        user = bot.get_user(imp["user_id"]) or await bot.fetch_user(imp["user_id"])
+        await user.send(bot.command_refs(answer_text(imp, guild.name if guild else "the server")))
+    except discord.HTTPException as exc:
+        log.info("Couldn't DM %s the answer to /steam import %d (%s): /steam import shows it", imp["user_id"],
+                 import_id, exc)
 
 
 async def update_request(imp: dict, skip_message: int | None = None):
@@ -2579,12 +2619,16 @@ class ImportButton(ui.DynamicItem[ui.Button], template=r"steam-import:(?P<action
             await interaction.response.edit_message(content=bot.command_refs(text), view=view)
 
         if self.action in ("approve", "decline"):
+            before = bot.db.get_import(self.import_id)
             changed, text = decide_request(gid, user.id, user.display_name, admin, self.import_id,
                                            self.action == "approve")
             if not changed:
                 return await interaction.response.send_message(text, ephemeral=True)
             await show(text)
-            return await update_request(bot.db.get_import(self.import_id), interaction.message.id)
+            await update_request(bot.db.get_import(self.import_id), interaction.message.id)
+            if before["status"] == "waiting" and bot.db.get_import(self.import_id)["decided_by"] == user.id:
+                await tell_requester(self.import_id)  # answered just now, not before
+            return
         if self.action == "undo":
             return await show(undo_import(gid, user.id, admin, self.import_id))
         imp = bot.db.get_import(self.import_id)
@@ -2673,6 +2717,7 @@ class ImportPreview(ui.View):
         try:
             await show(import_text(imp), import_buttons(("cancel", import_id)))
             await post_request(interaction, import_id)
+            bot._request_replies[import_id] = interaction
         except Exception as exc:
             bot.db.delete_request(import_id)  # no admin can see it, so it mustn't block anyone or use up their day
             log.warning("Couldn't post the request for /steam import %d in %s: %r", import_id, gid, exc)

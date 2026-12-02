@@ -481,6 +481,13 @@ class PressingButtons(ImportCase):
         super().setUp()
         self.db.set_steam_account(ME, MY_STEAM)
         self.plan = {"library": 2, "known": 0, "appids": [1, 2], "likely": 1}
+        # Never a real DM: get_user gives this made-up person, whose DMs are open unless a test closes them
+        self.dm = SimpleNamespace(send=AsyncMock())
+        for p in (patch.object(B.bot, "get_user", return_value=self.dm),
+                  patch.object(B.bot, "get_guild", lambda gid: SimpleNamespace(id=gid, name="Test *server*", members=[])),
+                  patch.dict(B.bot._request_replies, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def interaction(self, user=ME, admin=False, message_id=50):
         i = MagicMock(guild_id=GUILD_A, guild=SimpleNamespace(id=GUILD_A))
@@ -489,6 +496,7 @@ class PressingButtons(ImportCase):
         i.message.id = message_id
         i.response.edit_message, i.response.send_message = AsyncMock(), AsyncMock()
         i.edit_original_response = AsyncMock()
+        i.is_expired = MagicMock(return_value=False)
         i.followup.send = AsyncMock(return_value=SimpleNamespace(id=70, channel=SimpleNamespace(id=60)))
         return i
 
@@ -504,6 +512,7 @@ class PressingButtons(ImportCase):
         async def press():
             with patch.object(B.bot, "run_in_background") as started:
                 await B.ImportButton(action, import_id).callback(i)
+            self.started_with = started.call_args
             return started.call_count
         return asyncio.run(press())
 
@@ -548,6 +557,63 @@ class PressingButtons(ImportCase):
             self.assertIn("wasn't sent", i.edit_original_response.call_args.kwargs["content"])
             self.assertEqual(self.db.imports(GUILD_A), [])
             self.assertIsNone(self.state())
+
+    def ask(self) -> tuple[int, MagicMock]:
+        """A member presses "Ask an admin": -> (the request, their interaction)."""
+        i = self.interaction()
+        self.press_add(i)
+        i.edit_original_response.reset_mock()
+        return self.db.imports(GUILD_A)[0]["id"], i
+
+    def test_the_answer_goes_to_the_private_reply_while_it_can(self):
+        import_id, asked = self.ask()
+        self.assertEqual(self.press("approve", import_id, self.interaction(ADMIN, admin=True)), 1)
+        text = asked.edit_original_response.call_args.kwargs["content"]
+        self.assertIn("Approved by user 3. Adding games: 0 of 2 checked", text)
+        self.assertIsNotNone(self.started_with.args[1])  # the same reply keeps showing the progress
+        self.dm.send.assert_not_awaited()
+
+    def test_otherwise_one_dm(self):
+        import_id, asked = self.ask()
+        asked.is_expired.return_value = True  # 15 minutes later
+        self.press("decline", import_id, self.interaction(ADMIN, admin=True))
+        asked.edit_original_response.assert_not_awaited()
+        self.dm.send.assert_awaited_once()
+        self.assertEqual(self.dm.send.call_args.args[0],
+                         "Your Steam import in **Test \\*server\\*** was declined by user 3. Nothing was added.")
+        self.press("decline", import_id, self.interaction(ADMIN, admin=True))  # pressed again: no second DM
+        self.dm.send.assert_awaited_once()
+
+    def test_after_a_restart_an_approval_is_a_dm_too(self):
+        import_id, _ = self.ask()
+        B.bot._request_replies.clear()
+        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
+        self.assertIsNone(self.started_with.args[1])
+        self.assertIn("was approved by user 3. Adding games now.", self.dm.send.call_args.args[0])
+
+    def test_a_dismissed_reply_means_a_dm(self):
+        import_id, asked = self.ask()
+        asked.edit_original_response.side_effect = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"),
+                                                                    "Unknown Message")
+        self.press("decline", import_id, self.interaction(ADMIN, admin=True))
+        self.dm.send.assert_awaited_once()
+
+    def test_closed_dms_change_nothing(self):
+        import_id, asked = self.ask()
+        asked.is_expired.return_value = True
+        self.dm.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Cannot send")
+        i = self.interaction(ADMIN, admin=True)
+        self.press("decline", import_id, i)
+        self.assertIn("Declined by user 3", i.response.edit_message.call_args.kwargs["content"])
+        self.assertIn("Declined by user 3", self.reply()[0])  # /steam import still says so
+
+    def test_nobody_is_told_after_they_left_or_cancelled(self):
+        import_id, asked = self.ask()
+        self.db.forget_member(GUILD_A, ME)
+        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
+        self.dm.send.assert_not_awaited()
+        asked.edit_original_response.assert_not_awaited()
+        self.assertEqual(self.db.get_import(import_id)["status"], "cancelled")
 
     def test_approve_and_decline_buttons(self):
         import_id = self.start(status="waiting")
