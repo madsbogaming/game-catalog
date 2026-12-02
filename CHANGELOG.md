@@ -6,6 +6,14 @@ Nothing here is posted by itself. Servers that turned on **Bot updates** with `/
 
 Each entry starts with `## <date>: <title>`. That heading is how a server remembers it already got an entry, so don't change it once it's been posted.
 
+## 2026-12-02: Add your Steam library to the catalog
+
+- **New: `/steam import`.** It adds the games from your own Steam library that you can play together online. You see a preview first, and only you see the replies. Imported games aren't marked as wanted, and other people's game posts stay as they are.
+- **Your own account only.** Connect Steam to Discord (User Settings > Connections) and sign in to `/catalog` once, so the bot knows the account is yours.
+- **Admins decide.** A member's import is a request that only this server's admins can approve or decline. Admins are people picked with `/setup admin`, or anyone with Manage Messages if none are picked. Admins' own imports start right away.
+- **Admins: pick where requests go** with `/setup post` > Steam import requests, for example a mod channel. Until you do, requests are posted where the command is used.
+- **Changed your mind?** `/steam undo` takes the games out again.
+
 ## 2026-11-04: Game Catalog is open to every server
 
 - **New name.** The bot is now called Game Catalog, with a new look.
