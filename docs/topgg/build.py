@@ -116,6 +116,10 @@ def tile_art(name: str) -> str:
         "gotg": "".join(f'<rect x="22" y="{y}" width="84" height="18" rx="4" fill="#2b2d31"/><rect x="22" y="{y}" width="5" '
                         f'height="18" rx="2" fill="{c}"/><rect x="35" y="{y + 6}" width="{w}" height="6" rx="3" fill="{c}"/>'
                         for y, c, w in ((8, "#23a55a", 58), (31, "#5865f2", 42), (54, "#80848e", 30))),
+        "import": "".join(
+            f'<rect x="10" y="{y}" width="30" height="16" rx="3" fill="{c}"/><rect x="48" y="{y + 5}" width="{w}" height="6" '
+            f'rx="3" fill="#5d6069"/>' + strokes("check", 96, y - 3, .9, "#23a55a")
+            for y, c, w in ((8, "#5865f2", 38), (32, "#b05fc4", 30), (56, "#2b7a78", 42))),
         "deals": ('<rect x="12" y="23" width="104" height="34" rx="6" fill="#344654"/><path d="M62 23h48a6 6 0 0 1 6 6v22a6 6 0 0 1-6 6H62z" '
                   'fill="#4c6b22"/><text x="89" y="45" text-anchor="middle" fill="#beee11">−70%</text>'
                   '<text x="37" y="45" text-anchor="middle" fill="#beee11">4,49€</text>'),
@@ -130,7 +134,8 @@ TILES = (("catalog", "Shared catalog", "Every link in one place"),
          ("wants", "Votes & ratings", "See what everyone wants"),
          ("ping", "Ping to play", "Call the squad in a click"),
          ("gotg", "Daily #GOTG", "Games to play tonight"),
-         ("deals", "Deals & free games", "Posted automatically"))
+         ("deals", "Deals & free games", "Posted automatically"),
+         ("import", "Steam import", "Add your whole library"))
 
 FACES = {"N": "#5865f2", "P": "#b05fc4", "J": "#d9622b", "B": "#2b7a78", "M": "#a8762a"}
 
@@ -215,9 +220,9 @@ CSS = """
 .gotg .gotg-mini{position:absolute;transform-origin:0 0}
 .gotg .gotg-mini svg{display:block;width:100%;height:auto}
 .gotg .gotg-mini img{position:absolute;left:4.2%;top:4.5%;display:block;width:91.6%;height:46%;border-radius:4px;object-fit:cover;background:#2b2d31}
-.gotg .gotg-tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:18px}
-.gotg .gotg-tile{min-width:0;padding:14px 8px;border:1px solid #2d2f35;border-radius:12px;background:#101114;text-align:center}
-.gotg .gotg-tile-art{display:block;width:100%;max-width:128px;height:auto;aspect-ratio:128/80;margin:0 auto 10px}
+.gotg .gotg-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:18px}
+.gotg .gotg-tile{display:grid;grid-template-columns:96px minmax(0,1fr);align-items:center;gap:0 14px;min-width:0;padding:10px 12px;border:1px solid #2d2f35;border-radius:12px;background:#101114;text-align:left}
+.gotg .gotg-tile-art{display:block;width:96px;height:auto;aspect-ratio:128/80;margin:0}
 .gotg .gotg-name{color:#fff;font-size:14px;font-weight:700;line-height:1.3}
 .gotg .gotg-cap{margin-top:2px;color:#a5a7b0;font-size:12px;line-height:1.35}
 .gotg .gotg-duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
@@ -275,8 +280,7 @@ CSS = """
 .gotg .gotg-duo,.gotg .gotg-steps{grid-template-columns:minmax(0,1fr)}
 .gotg .gotg-steps{gap:14px}
 .gotg .gotg-tiles{grid-template-columns:minmax(0,1fr);gap:8px}
-.gotg .gotg-tile{display:grid;grid-template-columns:96px minmax(0,1fr);align-items:center;gap:0 14px;padding:8px 12px;text-align:left}
-.gotg .gotg-tile-art{width:96px;margin:0}
+.gotg .gotg-tile{padding:8px 12px}
 }
 @container gotg (max-width:480px){
 .gotg .gotg-hero{grid-template-columns:minmax(0,1fr)}
@@ -302,7 +306,8 @@ def page() -> str:
         '<p class="gotg-sub">Your friends post game links in Discord. Get on the Game turns them into one catalog your '
         f'whole server can browse, vote on and play from.</p></div>{hero_art()}</section>\n'
         '<section class="gotg-panel"><h3 class="gotg-h">From a link to game night</h3>'
-        '<p class="gotg-sub">Post a Steam or Battle.net link. The bot fills in the price, reviews and tags.</p>'
+        '<p class="gotg-sub">Post a Steam or Battle.net link. The bot fills in the price, reviews and tags. Or add your '
+        'whole Steam library with <b>/steam import</b>, once an admin approves.</p>'
         f'<div class="gotg-tiles">{tiles}</div></section>\n'
         '<div class="gotg-duo">'
         + panel(catalog_preview(), "Your server's catalog", "Search, vote and rate with <b>/catalog</b>, right inside "
