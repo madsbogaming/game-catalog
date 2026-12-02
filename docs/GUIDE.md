@@ -22,6 +22,8 @@ A Discord bot that watches your server for **Steam store links** and **Instagram
 | `/random` | Pick a game for tonight (weighted toward games more people want). Has a reroll button. |
 | `/add` | Add a Steam game by name or link without posting it. |
 | `/link` | Tell the bot which Steam game a reel is about. |
+| `/steam import` | Add the games in **your own** Steam library that fit the catalog, once an admin approves it. See [Adding your Steam library](#adding-your-steam-library). |
+| `/steam undo` | Remove the games a Steam import added. You can undo your own imports, admins any of the server's. |
 | `/status` | Mark a game as Want to play / Playing / Played / Dropped. |
 | `/tag` | Add your own tags, e.g. `horror, party, 4 players`. |
 | `/genres` | See the genres and tags in your catalog. |
@@ -34,12 +36,27 @@ A Discord bot that watches your server for **Steam store links** and **Instagram
 | `/setup show` | See which channels the bot reads and posts in on this server, and who its admins are. |
 | `/setup watch` | Put game links from a channel into the catalog (`on: False` stops it). Run `/backfill` there afterwards for the older links. |
 | `/setup read` | Let the bot read a channel or thread without adding its links, e.g. a feedback thread. |
-| `/setup post` | Pick the channel for free Steam games, weekly deals, achievements, Played rule posts, #GOTG or Bot updates (big new features now and then, off until you pick a channel). Leave the channel empty to turn those posts off, or pick `default: True` to go back to the default. |
+| `/setup post` | Pick the channel for free Steam games, weekly deals, achievements, Played rule posts, #GOTG, Bot updates (big new features now and then, off until you pick a channel) or Steam import requests (posted where `/steam import` is used until you pick a channel). Leave the channel empty to turn those posts off, or pick `default: True` to go back to the default. |
 | `/setup admin` | Let someone use every command on this server (`on: False` takes it away). |
 | `/setup country` | Show Steam prices in your country's currency, e.g. `dk` or `us`. Leave it empty to go back to the default. |
 | `/setup timezone` | The time zone #GOTG and the weekly deals post in, e.g. `Europe/Copenhagen`. Start typing a city to pick one. |
 
-Everyone can use `/catalog`, `/random` and `/link`. All other commands are only for the server's admins, and regular members don't see them. A server's admins are the ones picked with `/setup admin`; on the home server (`GUILD_ID`) it's `ADMIN_IDS` in `.env` until you pick some. With no admins picked, mods (Manage Messages permission) can use them.
+Everyone can use `/catalog`, `/random`, `/link` and `/steam`. All other commands are only for the server's admins, and regular members don't see them. A server's admins are the ones picked with `/setup admin`; on the home server (`GUILD_ID`) it's `ADMIN_IDS` in `.env` until you pick some. With no admins picked, mods (Manage Messages permission) can use them.
+
+### Adding your Steam library
+
+`/steam import` adds the games in your Steam library to the server's catalog, once one of the server's admins approves it. All its replies are private, and nothing is posted per game. Only the request to the admins is posted.
+
+- **Only your own account.** It has to be the Steam account your Discord sign-in shows: connect Steam in Discord (User Settings → Connections), then sign in to `/catalog`. `profile` can stay empty. If you fill it in (a `steamcommunity.com/id/…` or `/profiles/…` link, or a 17-digit SteamID), it must be that same account. A typed profile is never saved and never links an account. **Game details** must be public in Steam's privacy settings, and the bot needs `STEAM_API_KEY`.
+- **A preview first.** It shows about how many games can be added, and nothing happens until you press the button.
+- **An admin approves it.** **Ask an admin** sends a request with your name, about how many games would be added, how many there are to check, and how many the catalog has. It doesn't show your Steam profile or which games they are. Only admins can press **Approve** or **Decline**, and nobody is pinged. The import starts as soon as it's approved, even if you're offline. You're told the answer in your private reply when Discord still lets the bot change it (for about 15 minutes, if the bot hasn't restarted), and otherwise in one DM. With DMs closed, `/steam import` shows it. The same goes for an admin undoing your import. You can cancel a request, and it expires after 7 days. An admin's own import needs no request: pressing **Add** counts as the approval.
+- **Where requests go.** Admins can pick a channel, such as a private mod channel, with `/setup post` → Steam import requests. The bot must be able to post there: if it can't, or the channel is gone, the request isn't sent and the person is told. Without a channel (or with it turned off), the request is posted where the command was used, so everyone there sees it. If a request's message is deleted, admins can still answer it by running `/steam import`.
+- **What an approval covers.** Only the games on that request's list. Going on with an import that stopped needs no new approval, but it can't add anything else, even if you link another Steam account in between.
+- **The usual rules.** Every game gets the same checks as a posted link, and games let in with `/allow` skip them. A quick check of 50 games at a time skips most of the rest. The others are looked up one by one with a pause in between, to stay within Steam's limits, so a big library can take 15 minutes or more. Games already in the catalog stay as they are.
+- **What it doesn't do.** An import doesn't mark games as wanted or owned (owned games and hours still come from the sign-in). Imported games show who added them, but don't count toward Explorer or Early bird, aren't in the weekly deals until someone wants them, and aren't in the Played rule post. #GOTG can pick them.
+- **Limits.** Each server has one request or import at a time, and each person can ask for (or, as an admin, start) one a day there. If it stopped early (Steam stopped answering, or the bot restarted) or Steam didn't answer for some games, run `/steam import` and press **Continue** at any time. A day after it was asked for, you can also drop the games that are left, to ask for a new import.
+- **Progress and results.** Discord lets the bot update its reply for 15 minutes. After that the import goes on, and `/steam import` shows how far it is or how it went.
+- **Undo.** The button under the result or `/steam undo` removes the games that import added, also while it's still running. Games people have since wanted, rated, played, posted or changed stay, and so do games let in with `/allow`.
 
 ### More than one server
 

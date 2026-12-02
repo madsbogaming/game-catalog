@@ -6,7 +6,8 @@ r"""Try "Played needs 3 players" (S13) without going live: the real catalog page
 
 Copies catalog.db to a temporary file and works only on that copy: the real catalog, Discord and the bot are never
 touched, nothing is posted and nobody is pinged. /sim lets you be anyone in the catalog: open the catalog as them,
-or see the bot's Discord messages as they would see them (with working buttons). Stop it with Ctrl+C; the copy is
+or see the bot's Discord messages as they would see them (with working buttons). "Steam import as them" uses the
+library saved in the copy instead of asking Steam for it, but looks the games up on Steam like the bot does. Stop it with Ctrl+C; the copy is
 thrown away, so every run starts from the real catalog as it is now.
 """
 
@@ -92,6 +93,7 @@ class Guild:
 class Bot:
     """Just enough of the bot for the catalog page."""
     application_id = 0
+    intents = discord.Intents.all()  # the catalog shows who is online
 
     def __init__(self, session):
         self.db, self.web, self.guild = db, session, Guild()
@@ -182,6 +184,8 @@ class SimSite(CatalogSite):
         app.router.add_get("/sim/as/{uid}", self.sim_as)
         app.router.add_get("/sim/discord/{uid}", self.sim_discord)
         app.router.add_get("/sim/discord/{uid}/answer/{entry}/{answer}", self.sim_answer)
+        app.router.add_get("/sim/steam/{uid}", self.sim_steam)
+        app.router.add_get("/sim/steam/{uid}/{action}", self.sim_steam_press)
         app.router.add_get("/sim/gotg/{uid}", self.sim_gotg)
         app.router.add_get("/sim/gotg/{uid}/form", self.sim_gotg_form)
         app.router.add_get("/sim/gotg/{uid}/answer", self.sim_gotg_answer)
@@ -204,7 +208,8 @@ class SimSite(CatalogSite):
         progress, _ = B.bot.played_rule_state(GUILD_ID)
         rows = "".join(f'<tr><td>{html.escape(name)}</td><td>{n} to answer</td><td><a href="/sim/as/{uid}">Catalog as them</a></td>'
                        f'<td><a href="/sim/discord/{uid}">Discord as them</a></td>'
-                       f'<td><a href="/sim/gotg/{uid}">#GOTG as them</a></td></tr>' for uid, name, n in people())
+                       f'<td><a href="/sim/gotg/{uid}">#GOTG as them</a></td>'
+                       f'<td><a href="/sim/steam/{uid}">Steam import as them</a></td></tr>' for uid, name, n in people())
         body = (f"<h1>Who do you want to be?</h1><p>{progress[0]} of {progress[1]} Played games have "
                 f"{B.PLAYERS_NEEDED} players right now. Answer as a few people and watch games reach "
                 f"{B.PLAYERS_NEEDED}.</p><table>{rows}</table>")
@@ -232,6 +237,68 @@ class SimSite(CatalogSite):
         body += (f'<div class="who">The reminder 3 days before the deadline (only sent if games are still short)</div>'
                  f'{"".join(draw(c, uid) for c in B.played_rule_reminder_view(left).children)}' if left else "")
         return web.Response(text=PAGE.format(body=body), content_type="text/html")
+
+    def steam_page(self, uid: int, admin: bool, text: str, view=None):
+        """A private reply to /steam import, with its buttons as links. ?admin=1: as if they were a server admin."""
+        query = "?admin=1" if admin else ""
+        buttons = [(view.add.label, "add"), ("Cancel", "cancel")] if isinstance(view, B.ImportPreview) else [
+            (b.item.label, f"{b.action}-{b.import_id}") for b in (view.children if view else ())]
+        links = "".join(f'<a class="btn {"blue" if n == 0 else "grey"}" href="/sim/steam/{uid}/{action}{query}">'
+                        f'{html.escape(label)}</a>' for n, (label, action) in enumerate(buttons))
+        other = (f'<a href="/sim/steam/{uid}">Run it as a member</a>' if admin
+                 else f'<a href="/sim/steam/{uid}?admin=1">Run it as an admin</a>')
+        waiting = db.open_import(GUILD_ID)
+        request_post = (f'<div class="who">The request (in the admins\' channel, or where the command was used)</div>'
+                        f'<div class="box" style="border-color:#f0b232"><p>{markdown(B.request_text(waiting))}</p></div>'
+                        if waiting and waiting["status"] == "waiting" else "")
+        body = (f'<p><a href="/sim">← Pick someone else</a> · <a href="/sim/as/{uid}">Catalog as them</a> · {other}</p>'
+                f'<form action="/sim/steam/{uid}"><h4>/steam import</h4><input name="profile" size="50" '
+                f'placeholder="profile (optional)">{"<input type=hidden name=admin value=1>" if admin else ""} '
+                '<button class="btn blue" style="border:0">Run</button></form>'
+                f'<div class="who">Only {html.escape(Member(uid).display_name)} sees this</div><div class="box" '
+                f'style="border-color:#5865f2"><p>{markdown(text)}</p><div class="row">{links}</div></div>{request_post}')
+        return web.Response(text=PAGE.format(body=body), content_type="text/html")
+
+    async def sim_steam(self, request):
+        uid, admin = int(request.match_info["uid"]), "admin" in request.query
+        text, view = await B.import_reply(GUILD_ID, uid, request.query.get("profile") or None, admin)
+        if isinstance(view, B.ImportPreview):
+            self.previews[uid] = view
+        return self.steam_page(uid, admin, text, view)
+
+    async def sim_steam_press(self, request):
+        """The same steps as the real buttons (ImportPreview and ImportButton), without Discord."""
+        uid, admin = int(request.match_info["uid"]), "admin" in request.query
+        action, _, number = request.match_info["action"].partition("-")
+        if number.isdecimal():
+            import_id = int(number)
+            imp = db.get_import(import_id)
+            if action in ("approve", "decline"):
+                _, text = B.decide_request(GUILD_ID, uid, Member(uid).display_name, admin, import_id, action == "approve")
+                return self.steam_page(uid, admin, text)
+            if action == "undo":
+                return self.steam_page(uid, admin, B.undo_import(GUILD_ID, uid, admin, import_id))
+            if not imp or imp["user_id"] != uid:
+                return self.steam_page(uid, admin, B.NOT_YOUR_IMPORT)
+            if action == "cancel":
+                db.set_import(import_id, "cancelled", only_from=("waiting",))
+            elif action == "drop":
+                db.drop_import_list(import_id)
+            elif action == "continue" and not db.open_import(GUILD_ID) and db.resume_import(import_id):
+                B.bot.run_in_background(import_id)
+            imp = db.get_import(import_id)
+            return self.steam_page(uid, admin, B.import_text(imp), B.import_view(imp))
+        view = self.previews.pop(uid, None)
+        if action != "add" or not view:
+            return self.steam_page(uid, admin, "Cancelled. Nothing was added.")
+        state = B.import_state(GUILD_ID, uid, admin)
+        if state:
+            return self.steam_page(uid, admin, *state)
+        import_id = db.create_import(GUILD_ID, uid, Member(uid).display_name, "running" if view.admin else "waiting",
+                                     view.plan, int(time.time()))
+        if view.admin:
+            B.bot.run_in_background(import_id)
+        return self.steam_page(uid, admin, *B.import_state(GUILD_ID, uid, admin))
 
     async def sim_gotg(self, request, notes: list[tuple[str, str]] = ()):
         """Today's #GOTG post as the bot would send it at 16:30 (picked now on the copy if it hasn't been yet)."""
@@ -284,6 +351,16 @@ async def main():
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15),
                                      headers={"User-Agent": "Mozilla/5.0 (game-catalog discord bot)"}) as session:
         site = SimSite(Bot(session), PORT, GUILD_ID, client_secret="simulation")
+        # /steam import: the library saved in the copy stands in for the two questions that need a Steam key
+        site.previews, B.STEAM_API_KEY, B.bot.web = {}, "simulation", session
+        B.bot.get_guild = site.bot.get_guild
+
+        async def saved_library(_session, _key, steam_id):
+            return next((db.owned(uid) or None for uid, sid in db.steam_accounts().items() if sid == steam_id), None)
+
+        async def no_such_name(_session, _key, _name):
+            return None
+        B.sources.fetch_library, B.sources.resolve_profile_name = saved_library, no_such_name
         site.public_url = f"http://127.0.0.1:{PORT}"
         site.played_deadline = int(time.time()) - 60 if "--after-deadline" in sys.argv else B.PLAYED_RULE_DEADLINE
         for game in B.bot.promote_played():  # what the bot does a minute after it starts

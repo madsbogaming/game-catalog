@@ -26,12 +26,22 @@ IG_RE = re.compile(
 BNET_SHOP_RE = re.compile(r"https?://(?:[a-z]{2}\.)?shop\.battle\.net/(?:[a-z]{2}-[a-z]{2}/)?(product|family)/([a-z0-9-]+)", re.I)
 BNET_SITE_RE = re.compile(r"https?://((?!www\.|shop\.|news\.|support\.|account\.)[a-z0-9-]+)\.blizzard\.com"
                           r"(?:/[a-z]{2}-[a-z]{2})?/?(?=[\s>)]|$)", re.I)
+# A Steam profile: steamcommunity.com/id/<name> or /profiles/<SteamID64>, also one of its pages (.../games/?tab=all)
+PROFILE_RE = re.compile(r"(?:https?://)?(?:www\.)?steamcommunity\.com/(?:id/(?P<name>[A-Za-z0-9_-]{2,32})|"
+                        r"profiles/(?P<id>[0-9]{17}))(?:[/?#]\S*)?", re.I)
+STEAM_ID_MIN = 76561197960265728  # the SteamID64s of people's own accounts (not groups or game servers)
+STEAM_ID_MAX = STEAM_ID_MIN + 2 ** 32 - 1
 STEAM_LOBBY_RE = re.compile(r"steam://joinlobby/(\d+)/", re.I)  # Steam's "join my lobby" links
 URL_RE = re.compile(r"<?https?://\S+>?")
 
 # Steam store category ids
 COOP_CATEGORIES = {9, 38, 39, 48}  # Co-op, Online Co-op, Split Screen Co-op, LAN Co-op
 MULTI_CATEGORIES = COOP_CATEGORIES | {1, 24, 27, 36, 37, 44, 47, 49}  # Multi-player, PvP, Remote Play Together…
+
+# The ids of Steam's user tags that mention playing together (IStoreService/GetTagList): Massively Multiplayer, Co-op,
+# MMORPG, PvP, Local Co-Op, Online Co-Op, Multiplayer, Co-op Campaign, 4 Player Local, Party Game, Local Multiplayer,
+# Split Screen, Asynchronous Multiplayer
+MULTI_TAG_IDS = {128, 1685, 1754, 1775, 3841, 3843, 3859, 4508, 4840, 7178, 7368, 10816, 17770}
 
 # Steam user tags that mean you can play it with others (used when the store categories are missing, e.g. unreleased games)
 # How games can be played together. You play together online, so a game needs online multiplayer;
@@ -103,6 +113,19 @@ def find_reels(text: str) -> list[tuple[str, str]]:
         path = "p" if kind.lower() == "p" else "reel"
         out.setdefault(code, f"https://www.instagram.com/{path}/{code}/")
     return list(out.items())
+
+
+def parse_steam_profile(text: str) -> tuple[str, str] | None:
+    """-> ("id", SteamID64) or ("name", custom profile name), or None when it isn't a Steam profile. Only the id or
+    name is used from here on: the bot never opens the address someone typed."""
+    text = (text or "").strip().removeprefix("<").removesuffix(">")
+    m = PROFILE_RE.fullmatch(text)
+    if m and m["name"]:
+        return "name", m["name"]
+    steam_id = m["id"] if m else text
+    if re.fullmatch(r"[0-9]{17}", steam_id) and STEAM_ID_MIN <= int(steam_id) <= STEAM_ID_MAX:
+        return "id", steam_id
+    return None
 
 
 def strip_links(text: str) -> str:
@@ -216,6 +239,69 @@ async def fetch_playtime(session: aiohttp.ClientSession, key: str, steam_id: str
     if games is None:
         return None
     return {g["appid"]: (g.get("playtime_forever") or 0, g.get("rtime_last_played") or None) for g in games}
+
+
+class SteamDown(Exception):
+    """Steam didn't answer (it's down, or it turned the request away)."""
+
+
+async def resolve_profile_name(session: aiohttp.ClientSession, key: str, name: str) -> str | None:
+    """The SteamID64 behind steamcommunity.com/id/<name>, or None when there's no such profile. Raises SteamDown."""
+    data = await _get(session, "https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/",
+                      params={"key": key, "vanityurl": name, "format": "json"})
+    response = (data or {}).get("response")
+    if not response:
+        raise SteamDown
+    return str(response["steamid"]) if response.get("success") == 1 and response.get("steamid") else None
+
+
+async def fetch_library(session: aiohttp.ClientSession, key: str, steam_id: str) -> set[int] | None:
+    """The app ids in a Steam library, or None when Steam doesn't share it (game details are private). Unlike
+    fetch_playtime() it tells that apart from Steam not answering, which raises SteamDown."""
+    data = await _get(session, "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/",
+                      params={"key": key, "steamid": steam_id, "include_played_free_games": 1, "format": "json"})
+    if not isinstance(data, dict) or "response" not in data:
+        raise SteamDown
+    response = data["response"]
+    if "games" not in response and "game_count" not in response:  # private: Steam answers with nothing in it
+        return None
+    return {g["appid"] for g in response.get("games") or []}
+
+
+async def fetch_store_items(session: aiohttp.ClientSession, appids: list[int], cc: str = "us") -> dict[int, dict]:
+    """Short store info (type, game modes, tags) of many games at once, 50 per request and no key needed: enough to
+    skip most games that can't be in the catalog. Raises SteamDown."""
+    found = {}
+    for i in range(0, len(appids), 50):
+        if i:
+            await asyncio.sleep(0.5)
+        query = {"ids": [{"appid": a} for a in appids[i:i + 50]],
+                 "context": {"language": "english", "country_code": cc.upper()},
+                 "data_request": {"include_tag_count": 20}}
+        data = await _get(session, "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/",
+                          params={"input_json": json.dumps(query)})
+        items = ((data or {}).get("response") or {}).get("store_items")
+        if items is None:
+            raise SteamDown
+        found |= {item.get("appid") or item.get("id"): item for item in items}
+    return found
+
+
+def may_fit(item: dict | None) -> bool:
+    """False when short store info already rules a game out: not a game, not on the store, or no sign of playing
+    together in its modes or tags. The full rules (fetch_steam) decide about the rest."""
+    if not item:
+        return True  # no answer about this one: the full lookup decides
+    if item.get("success", 1) != 1 or item.get("type", 0) != 0:
+        return False
+    modes = set((item.get("categories") or {}).get("supported_player_categoryids") or [])
+    return bool(modes & (MULTI_CATEGORIES | {20}) or set(item.get("tagids") or []) & MULTI_TAG_IDS)  # 20: MMO
+
+
+def likely_fits(item: dict | None) -> bool:
+    """The game modes in short store info already say it can be played together online (for the preview's estimate)."""
+    modes = set(((item or {}).get("categories") or {}).get("supported_player_categoryids") or [])
+    return may_fit(item) and bool(modes & {20, 27, 36, 38} or (modes & {1, 9, 49} and not modes & {24, 37, 39, 47, 48}))
 
 
 async def fetch_now_playing(session: aiohttp.ClientSession, key: str, steam_ids: list[str]) -> dict[str, int]:

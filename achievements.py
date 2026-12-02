@@ -69,7 +69,8 @@ def values(conn, bot_id: int | None, guild_id: int) -> dict[int, dict[str, int]]
              "JOIN guild_members m ON m.guild_id = e.guild_id AND m.user_id = {t}.user_id")
     in_guild = "JOIN entries e ON e.id = {t}.entry_id AND e.guild_id = ?"  # tables of one game each
     put("explorer", conn.execute("SELECT added_by, COUNT(*) FROM entries e WHERE guild_id = ? AND kind != 'instagram' "
-                                 "AND added_by IS NOT NULL AND added_by != ? GROUP BY added_by", (guild_id, bot_id or 0)))
+                                 "AND added_by IS NOT NULL AND added_by != ? AND import_id IS NULL "  # not /steam import
+                                 "GROUP BY added_by", (guild_id, bot_id or 0)))
     # Played: Steam hours, time the bot saw them playing in Discord, or just seen playing it
     put("friendslopper", conn.execute(f"""
         SELECT user_id, COUNT(DISTINCT entry_id) FROM (
@@ -93,7 +94,7 @@ def values(conn, bot_id: int | None, guild_id: int) -> dict[int, dict[str, int]]
     put("buyers_remorse", conn.execute(f"SELECT r.user_id, COUNT(*) FROM refunds r {in_guild.format(t='r')} "
                                        "WHERE e.added_by = r.user_id GROUP BY r.user_id", g))
     put("early_bird", conn.execute("SELECT added_by, COUNT(*) FROM entries WHERE guild_id = ? AND release_ts IS NOT NULL "
-                                   "AND added_at < release_ts GROUP BY added_by", g))
+                                   "AND added_at < release_ts AND import_id IS NULL GROUP BY added_by", g))
     put("easy_to_please", conn.execute(f"SELECT r.user_id, COUNT(*) FROM ratings r {in_guild.format(t='r')} "
                                        "WHERE r.stars = 5 GROUP BY r.user_id", g))
     put("wishlist_warrior", conn.execute(f"SELECT i.user_id, COUNT(*) FROM interest i {in_guild.format(t='i')} "

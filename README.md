@@ -39,6 +39,7 @@ That's it. Post a Steam link and watch it land in the catalog. `/setup show` lis
 | `/catalog` | Opens the full catalog inside Discord: search, filter, vote and ping friends. |
 | `/random` | Picks a game for tonight. Don't like it? Reroll. |
 | `/link` | Tells the bot which game an Instagram reel is about. |
+| `/steam import` | Adds the games in your own Steam library that fit the catalog, once an admin approves it. `/steam undo` takes them out again. |
 
 Admins get more commands to add, tag, refresh and remove games, and `/setup` to pick the channels the bot uses on their server.
 

@@ -1,6 +1,6 @@
 # Terms of service
 
-*Last updated: 7 November 2026*
+*Last updated: 30 November 2026*
 
 These terms cover using the Get on the Game bot (called Game Catalog until 7 November 2026, "the bot") and its catalog page, run by Mads ([madsbogaming](https://github.com/madsbogaming) on GitHub, [mads.ringgaard@live.dk](mailto:mads.ringgaard@live.dk)). By adding the bot to a server or using it, you agree to them. What the bot keeps about you is in the [privacy policy](PRIVACY.md).
 
@@ -17,6 +17,7 @@ These terms are about **using** the bot. Copying, hosting or changing its code i
 
 - Follow [Discord's Terms of Service](https://discord.com/terms) and [Community Guidelines](https://discord.com/guidelines) when you use the bot.
 - Don't use it to spam, harass or mass-ping people, and don't try to break it, overload it or get at data that isn't yours.
+- Only use `/steam import` with your own Steam account. Server admins decide whether it's added to their server's catalog, and can undo any import there.
 - Don't post links to games or content that would break those rules. The bot turns away some kinds of games on its own (for example explicit ones), and admins can remove any game.
 
 ## Server admins
