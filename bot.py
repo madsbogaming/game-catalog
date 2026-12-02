@@ -477,7 +477,8 @@ class GameBot(commands.Bot):
         self.settings = Settings(self.db, DEFAULTS, self.channel_guild)  # each server's channels and admins
         self._titles: dict[int, tuple[float, dict[str, int]]] = {}  # guild -> (built at, normalized title -> entry id)
         self._imports: dict[int, asyncio.Task] = {}  # running /steam imports, by import id
-        # The private reply to each "Ask an admin" press, so the answer can go there (only while the bot runs)
+        # The person's latest private reply about each import ("Ask an admin", Add or Continue), so news about it can
+        # go there (only while the bot runs)
         self._request_replies: dict[int, discord.Interaction] = {}
         self._catching_up = False
         self._connected = False  # to Discord right now (the heartbeat only counts that time as "online")
@@ -2474,9 +2475,8 @@ def import_progress(interaction: discord.Interaction):
     """Keeps the reply to `interaction` up to date while its import runs."""
     async def progress(import_id: int):
         imp = bot.db.get_import(import_id)
-        # After 15 minutes the reply can't be changed any more: /steam import shows how it's going. And when it
-        # was undone, the reply to Undo already says so.
-        if not interaction.is_expired() and imp["status"] != "undone":
+        # After 15 minutes the reply can't be changed any more: /steam import shows how it's going
+        if not interaction.is_expired():
             await interaction.edit_original_response(content=bot.command_refs(import_text(imp)), view=import_view(imp))
     return progress
 
@@ -2504,7 +2504,7 @@ def decide_request(guild_id: int, admin_id: int, admin_name: str, admin: bool, i
 
 
 def live_reply(import_id: int) -> discord.Interaction | None:
-    """The private reply to the person's "Ask an admin" press, while Discord still lets it be changed."""
+    """The person's latest private reply about this import, while Discord still lets it be changed."""
     reply = bot._request_replies.get(import_id)
     return reply if reply and not reply.is_expired() else None
 
@@ -2518,12 +2518,14 @@ def answer_text(imp: dict, guild_name: str) -> str:
             f"Run `/steam import` in **{where}** to see how far it is.")
 
 
-async def tell_requester(import_id: int):
-    """An admin just answered: show it in the person's private reply if that can still be changed, or else DM them.
-    Nobody else sees either. With DMs closed they can still find out with /steam import."""
+async def tell_requester(import_id: int, dm: str | None = "answer"):
+    """News about someone's import: show it in their private reply if that can still be changed, or else DM them
+    `dm` ("answer": an admin's answer to their request; None: no DM). Nobody else sees either. With DMs closed they
+    can still find out with /steam import."""
     imp = bot.db.get_import(import_id)
     reply = live_reply(import_id)
-    bot._request_replies.pop(import_id, None)
+    if not imp or imp["status"] not in ("running", "stopped", "done"):  # nothing more can happen to it
+        bot._request_replies.pop(import_id, None)
     if not imp or not imp["user_id"]:
         return
     if reply:
@@ -2531,13 +2533,26 @@ async def tell_requester(import_id: int):
             return await reply.edit_original_response(content=bot.command_refs(import_text(imp)), view=import_view(imp))
         except discord.HTTPException:
             pass  # dismissed or gone: a DM it is
+    if dm is None:
+        return
     guild = bot.get_guild(imp["guild_id"])
+    where = guild.name if guild else "the server"
     try:
         user = bot.get_user(imp["user_id"]) or await bot.fetch_user(imp["user_id"])
-        await user.send(bot.command_refs(answer_text(imp, guild.name if guild else "the server")))
+        await user.send(bot.command_refs(answer_text(imp, where) if dm == "answer"
+                                       else dm.format(where=discord.utils.escape_markdown(where))))
     except discord.HTTPException as exc:
-        log.info("Couldn't DM %s the answer to /steam import %d (%s): /steam import shows it", imp["user_id"],
-                 import_id, exc)
+        log.info("Couldn't DM %s about /steam import %d (%s): /steam import shows it", imp["user_id"], import_id, exc)
+
+
+async def tell_undone(import_id: int, undoer_id: int, undoer_name: str):
+    """Their reply shows it was undone; when someone else (an admin) undid it, a DM says so if the reply can't."""
+    imp = bot.db.get_import(import_id)
+    if not imp or imp["status"] != "undone" or imp["user_id"] == undoer_id:
+        return await tell_requester(import_id, dm=None)
+    who = discord.utils.escape_markdown(undoer_name).replace("{", "{{").replace("}", "}}")
+    await tell_requester(import_id, dm=f"Your Steam import in **{{where}}** was undone by {who}. The games it added were "
+                                      "removed, except ones people have since wanted, rated, played, posted or changed.")
 
 
 async def update_request(imp: dict, skip_message: int | None = None):
@@ -2630,7 +2645,8 @@ class ImportButton(ui.DynamicItem[ui.Button], template=r"steam-import:(?P<action
                 await tell_requester(self.import_id)  # answered just now, not before
             return
         if self.action == "undo":
-            return await show(undo_import(gid, user.id, admin, self.import_id))
+            await show(undo_import(gid, user.id, admin, self.import_id))
+            return await tell_undone(self.import_id, user.id, user.display_name)
         imp = bot.db.get_import(self.import_id)
         if not imp or imp["guild_id"] != gid or imp["user_id"] != user.id:
             return await interaction.response.send_message(NOT_YOUR_IMPORT, ephemeral=True)
@@ -2649,6 +2665,7 @@ class ImportButton(ui.DynamicItem[ui.Button], template=r"steam-import:(?P<action
                                                                    "Run `/steam import` again.", None)
                 return await show(text, view)
             bot.run_in_background(imp["id"], import_progress(interaction))
+            bot._request_replies[imp["id"]] = interaction
             await show(import_text(bot.db.get_import(imp["id"])))
 
 
@@ -2712,6 +2729,7 @@ class ImportPreview(ui.View):
         imp = bot.db.get_import(import_id)
         if self.admin:
             bot.run_in_background(import_id, import_progress(interaction))
+            bot._request_replies[import_id] = interaction
             return await show(import_text(imp))
         log.info("%s asked for /steam import %d in %s", user.display_name, import_id, gid)
         try:
@@ -2788,6 +2806,7 @@ async def steam_undo(interaction: discord.Interaction, which: str | None = None)
         return await interaction.response.send_message(text, ephemeral=True)
     text = undo_import(interaction.guild_id, interaction.user.id, is_server_admin(interaction), import_id)
     await interaction.response.send_message(text, ephemeral=True)
+    await tell_undone(import_id, interaction.user.id, interaction.user.display_name)
 
 
 # -- /setup: each server's own channels and admins (guilds.py) -----------------

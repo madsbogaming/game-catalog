@@ -615,6 +615,44 @@ class PressingButtons(ImportCase):
         asked.edit_original_response.assert_not_awaited()
         self.assertEqual(self.db.get_import(import_id)["status"], "cancelled")
 
+    def test_undo_shows_in_the_reply_and_tells_them_when_someone_else_did_it(self):
+        import_id, asked = self.ask()
+        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
+        asked.edit_original_response.reset_mock()
+        self.press("undo", import_id, self.interaction(ADMIN, admin=True))
+        self.assertEqual(asked.edit_original_response.call_args.kwargs["content"], "Your last Steam import was undone.")
+        self.dm.send.assert_not_awaited()  # their reply could still show it
+
+        import_id, asked = self.second_import()
+        asked.is_expired.return_value = True
+        self.press("undo", import_id, self.interaction(ADMIN, admin=True))
+        self.assertIn("was undone by user 3", self.dm.send.call_args.args[0])
+        self.assertIn("**Test \\*server\\***", self.dm.send.call_args.args[0])
+
+    def test_undoing_your_own_never_sends_a_dm(self):
+        import_id, asked = self.ask()
+        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
+        asked.is_expired.return_value = True
+        self.dm.send.reset_mock()
+        self.press("undo", import_id, self.interaction())
+        self.dm.send.assert_not_awaited()
+
+    def test_the_progress_reply_says_when_its_undone(self):
+        i = self.interaction()
+        import_id = self.start()
+        self.db.undo_import(import_id)
+        asyncio.run(B.import_progress(i)(import_id))
+        self.assertEqual(i.edit_original_response.call_args.kwargs["content"], "Your last Steam import was undone.")
+
+    def second_import(self):
+        """Another approved request from the same person, the day after."""
+        self.db.conn.execute("UPDATE steam_imports SET started_at = started_at - 200000")
+        import_id, asked = self.ask()
+        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
+        asked.edit_original_response.reset_mock()
+        self.dm.send.reset_mock()
+        return import_id, asked
+
     def test_approve_and_decline_buttons(self):
         import_id = self.start(status="waiting")
         i = self.interaction(OTHER)
