@@ -769,10 +769,28 @@ class ImportedGamesStayInTheBackground(ImportCase):
         soon = int(time.time()) + 10 ** 7
         self.run_import({n: meta(f"Game {n}", release_ts=soon, discount_pct=90, price_text="1 €") for n in range(1, 13)})
 
-    def test_no_explorer_or_early_bird(self):
-        mine = achievements.values(self.db.conn, 99, GUILD_A).get(ME, {})
-        self.assertNotIn("explorer", mine)
-        self.assertNotIn("early_bird", mine)
+    def test_no_achievements_at_all(self):
+        # Everything that could earn one, all on imported games: a want, ratings, a refund, hours, ownership, play
+        games = [self.db.get_by_key(GUILD_A, f"steam:{n}") for n in range(1, 13)]
+        for uid in (ME, OTHER):
+            self.db.set_owned(uid, set(range(1, 13)))
+            self.db.set_playtime(uid, {n: (6000, 1) for n in range(1, 13)})
+        for e in games:
+            self.db.update(e["id"], price_cents=99_999)
+            for uid in (ME, OTHER):
+                self.db.add_interest(e["id"], uid)
+                self.db.set_rating(e["id"], uid, None, 1)
+                self.db.set_refund(e["id"], uid, None, True, 1)
+                self.db.saw_game(e["id"], uid, 1)
+                self.db.add_tracked_playtime(e["id"], uid, 6000, 1)
+        self.assertEqual(achievements.values(self.db.conn, 99, GUILD_A), {})
+        self.assertEqual(achievements.refund_counts(self.db.conn, GUILD_A), [])
+
+    def test_a_posted_game_still_counts(self):
+        posted = add_steam(self.db, GUILD_A, 500, added_by=ME, release_ts=int(time.time()) + 10 ** 7)
+        self.db.add_interest(posted["id"], OTHER)
+        mine = achievements.values(self.db.conn, 99, GUILD_A)[ME]
+        self.assertEqual((mine["explorer"], mine["early_bird"], mine["trendsetter"]), (1, 1, 1))
 
     def test_only_a_deal_once_someone_wants_it(self):
         self.assertEqual(B.bot.deals(GUILD_A), ([], []))
