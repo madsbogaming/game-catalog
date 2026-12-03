@@ -402,6 +402,7 @@ def is_call_of_duty(meta: dict) -> bool:
 IMPORT_PAUSE = 2
 IMPORT_RETRY_PAUSE = 60
 IMPORT_MAX_MISSES = 3  # this many games in a row without an answer: stop, the person can go on later
+IMPORT_SHOW_EVERY = 25  # open catalog pages reload after this many imported games (and at the end), not after each one
 IMPORT_EVERY = 24 * 3600  # each person can ask for one import a day per server (going on with one doesn't count)
 REQUEST_DAYS = 7  # a request no admin answered goes after this long
 
@@ -684,7 +685,7 @@ class GameBot(commands.Bot):
         self.db.set_guild_meta(guild_id, "allowed_apps", json.dumps(sorted(self.allowed_apps(guild_id) | {appid})))
 
     def add_steam(self, guild_id: int, appid: int, meta: dict, origin: dict) -> dict:
-        entry = self.db.insert(guild_id, key=f"steam:{appid}", kind="steam",
+        entry = self.db.insert(guild_id, key=f"steam:{appid}", kind="steam", quietly="import_id" in origin,
                                url=f"https://store.steampowered.com/app/{appid}/", **origin, **stored_fields(meta))
         log.info("Archived Steam app %s (%s)", appid, entry["title"])
         # The new game counts for "playing" straight away, also for anyone already in it right now
@@ -732,7 +733,7 @@ class GameBot(commands.Bot):
 
     async def run_import(self, import_id: int, progress=None):
         appids = self.db.get_import(import_id)["appids"]
-        status, misses = "stopped", 0
+        status, misses, unshown = "stopped", 0, 0
 
         async def report():
             try:
@@ -748,6 +749,10 @@ class GameBot(commands.Bot):
                 if result is None:
                     break
                 self.db.import_checked(import_id, appid, result)
+                unshown += result == "added"
+                if unshown >= IMPORT_SHOW_EVERY:
+                    self.db.show_changes()
+                    unshown = 0
                 misses = misses + 1 if result == "failed" else 0
                 if misses >= IMPORT_MAX_MISSES:
                     log.warning("/steam import %d stopped: Steam doesn't answer", import_id)
@@ -761,6 +766,8 @@ class GameBot(commands.Bot):
         finally:
             # Only while it's running: one that was undone in the meantime stays undone
             self.db.set_import(import_id, status, only_from=("running",))
+            if unshown:
+                self.db.show_changes()
             imp = self.db.get_import(import_id)
             log.info("/steam import %d %s: %d of %d checked, %d added, %d rejected, %d failed", import_id,
                      *(imp[k] for k in ("status", "checked", "total", "added", "rejected", "failed")))
@@ -1504,7 +1511,10 @@ class GameBot(commands.Bot):
         self.db.saw_game(entry_id, member.id, now)  # their rating of it shows a "played" badge
         if member.id not in {uid for uid, _ in self.db.players(entry_id)}:
             self.db.set_playing(entry_id, member.id, member.display_name, True, now, by_bot=True)
-            self.db.add_interest(entry_id, member.id, member.display_name)
+            # Playing a game from someone's /steam import doesn't mean wanting to play it together: most of a library
+            # is played alone. Wanting it is up to them (the hours and the "played" still count)
+            if not self.db.get(entry_id)["import_id"]:
+                self.db.add_interest(entry_id, member.id, member.display_name)
             log.info("%s is playing %s (seen on %s), marked as playing", member.display_name, name, via)
         else:
             self.db.still_playing(entry_id, member.id, now)
@@ -2090,6 +2100,7 @@ async def random_game(interaction: discord.Interaction, genre: str | None = None
                       include_played: bool = False):
     rows = bot.db.query(interaction.guild_id, genre=genre, coop=coop_only, source="games",
                         status=None if include_played else ("want", "demo"))
+    rows = [r for r in rows if r["interest"] or not r["import_id"]]  # not a /steam import's games nobody wants
     if not rows:
         return await interaction.response.send_message("No games match that.", ephemeral=True)
     await RandomView(interaction.user.id, rows).send(interaction)

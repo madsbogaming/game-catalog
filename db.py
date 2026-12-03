@@ -382,13 +382,22 @@ class Database:
         ).fetchone()
         return self._decode(row)
 
-    def insert(self, guild_id: int, **fields) -> dict:
+    def insert(self, guild_id: int, *, quietly: bool = False, **fields) -> dict:
+        """`quietly`: open catalog pages don't reload for it yet (a /steam import adds hundreds of games, and tells
+        them with show_changes() now and then)."""
         fields = self._encode(fields)
         cols = ", ".join(["guild_id", *fields])
         marks = ", ".join("?" * (len(fields) + 1))
+        before = self.conn.total_changes
         cur = self.conn.execute(f"INSERT INTO entries ({cols}) VALUES ({marks})", (guild_id, *fields.values()))
         self.conn.commit()
+        if quietly:
+            self._quiet += self.conn.total_changes - before
         return self.get(cur.lastrowid)
+
+    def show_changes(self):
+        """Make open catalog pages reload, for quiet writes they should see now."""
+        self._quiet -= 1
 
     def update(self, entry_id: int, **fields):
         if not fields:
@@ -706,6 +715,38 @@ class Database:
         rows = self.conn.execute("SELECT user_id, user_name FROM playing WHERE entry_id = ? ORDER BY since",
                                  (entry_id,))
         return [tuple(r) for r in rows]
+
+    def game_details(self, guild_id: int) -> dict[str, dict]:
+        """Everything the catalog page shows per game, for all of a server's games at once (one query each, instead
+        of several per game: with a thousand games that was thousands of queries per page load). In the same order
+        as interested(), players(), ratings(), refunds(), seen_in_game(), tracked_playtime() and playtime()."""
+        in_guild = "JOIN entries e ON e.id = t.entry_id AND e.guild_id = ?"
+        g = (guild_id,)
+
+        def grouped(sql) -> dict[int, list]:
+            out: dict[int, list] = {}
+            for entry_id, *rest in self.conn.execute(sql, g):
+                out.setdefault(entry_id, []).append(tuple(rest))
+            return out
+
+        playtime: dict[int, dict[int, int]] = {}  # app id -> user id -> minutes
+        for appid, uid, minutes in self.conn.execute("SELECT appid, user_id, minutes FROM steam_playtime"):
+            playtime.setdefault(appid, {})[uid] = minutes
+        return {
+            "interested": grouped(f"SELECT t.entry_id, t.user_id, t.user_name FROM interest t {in_guild} "
+                                  "ORDER BY t.entry_id, t.user_id"),
+            "players": grouped(f"SELECT t.entry_id, t.user_id, t.user_name FROM playing t {in_guild} "
+                               "ORDER BY t.entry_id, t.since, t.user_id"),
+            "ratings": grouped(f"SELECT t.entry_id, t.user_id, t.stars FROM ratings t {in_guild} "
+                               "ORDER BY t.entry_id, t.user_id"),
+            "refunds": grouped(f"SELECT t.entry_id, t.user_id, t.user_name FROM refunds t {in_guild} "
+                               "ORDER BY t.entry_id, t.at, t.user_id"),
+            "seen": {eid: {uid for (uid,) in rows} for eid, rows in
+                     grouped(f"SELECT t.entry_id, t.user_id FROM seen_games t {in_guild}").items()},
+            "tracked": {eid: dict(rows) for eid, rows in
+                        grouped(f"SELECT t.entry_id, t.user_id, t.minutes FROM tracked_playtime t {in_guild}").items()},
+            "playtime": playtime,
+        }
 
     def link_message(self, message_id: int, entry_id: int):
         self.conn.execute("INSERT OR IGNORE INTO messages VALUES (?, ?)", (message_id, entry_id))

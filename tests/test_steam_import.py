@@ -286,6 +286,27 @@ class Importing(ImportCase):
         self.assertEqual((imp["status"], imp["added"]), ("done", 12))
         self.assertEqual(progress.await_count, 2)  # after 10 games, and at the end
 
+    def test_open_pages_reload_now_and_then_not_for_every_game(self):
+        versions = []
+        real = self.db.import_checked
+
+        def checked(*args):
+            real(*args)
+            versions.append(self.db.version)
+        with patch.object(self.db, "import_checked", checked):
+            before = self.db.version
+            imp = self.run_import({n: meta(f"Game {n}") for n in range(1, 61)})
+        self.assertEqual(imp["added"], 60)
+        self.assertEqual(len(set(versions)), 3)  # after 25 and 50 games: one version for each stretch
+        self.assertNotEqual(self.db.version, versions[-1])  # and the last 10 at the end
+        self.assertEqual(versions[0], before)  # the first 25 games don't make pages reload one by one
+        self.assertEqual(versions[0], versions[24])
+
+    def test_a_posted_game_still_reloads_pages_straight_away(self):
+        before = self.db.version
+        add_steam(self.db, GUILD_A, 1)
+        self.assertNotEqual(self.db.version, before)
+
     def test_stopped_by_a_restart(self):
         import_id = self.start()
         self.assertEqual(self.db.stop_unfinished_imports(), 1)
@@ -797,6 +818,32 @@ class ImportedGamesStayInTheBackground(ImportCase):
         game = self.db.get_by_key(GUILD_A, "steam:1")
         self.db.add_interest(game["id"], OTHER)
         self.assertEqual([e["id"] for e in B.bot.deals(GUILD_A)[1]], [game["id"]])
+
+    def test_playing_one_is_playing_not_wanting(self):
+        imported, posted = self.db.get_by_key(GUILD_A, "steam:1"), add_steam(self.db, GUILD_A, 500, "Posted")
+        member = SimpleNamespace(id=OTHER, display_name="user 2")
+        for e in (imported, posted):
+            B.bot.mark_entry_playing(member, e["id"], e["title"], 1)
+        self.assertEqual(self.db.players(imported["id"]), [(OTHER, "user 2")])
+        self.assertEqual(self.db.interested(imported["id"]), [])
+        self.assertEqual(self.db.interested(posted["id"]), [(OTHER, "user 2")])  # as before
+
+    def test_random_skips_them_until_someone_wants_one(self):
+        add_steam(self.db, GUILD_A, 500, "Posted")
+        shown = []
+
+        class Picked:
+            def __init__(self, owner, rows):
+                shown.append(sorted(r["title"] for r in rows))
+
+            async def send(self, interaction):
+                pass
+        interaction = SimpleNamespace(guild_id=GUILD_A, user=SimpleNamespace(id=ME))
+        with patch.object(B, "RandomView", Picked):
+            asyncio.run(B.random_game.callback(interaction))
+            self.db.add_interest(self.db.get_by_key(GUILD_A, "steam:3")["id"], OTHER)
+            asyncio.run(B.random_game.callback(interaction))
+        self.assertEqual(shown, [["Posted"], ["Game 3", "Posted"]])
 
     def test_not_in_the_played_rule_post(self):
         self.db.update(self.db.get_by_key(GUILD_A, "steam:1")["id"], status="played")
