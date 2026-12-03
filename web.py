@@ -61,6 +61,8 @@ IMAGE_HOSTS = ("steamstatic.com", "steampowered.com", "cdninstagram.com", "fbcdn
 USER_CACHE_SECONDS = 1800
 TAG_COOLDOWN = 1800  # seconds before the same person can tag the same friend again
 RECENT_DAYS = 7  # a game stays in "recent activity" until nobody has played it for this long
+GAMES_CACHE_SECONDS = 60  # a server's games are built once and shared by every open page, until the catalog changes
+                          # or this long (for "recent activity", which also changes with writes pages don't reload for)
 DISCORD_API = "https://discord.com/api/v10"
 MENTION_RE = re.compile(r"<@!?(\d+)>")
 TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
@@ -96,6 +98,7 @@ class CatalogSite:
         self.played_deadline: int | None = None  # after this, the page stops asking "Have you played these?"
         self._images: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._users: dict[tuple[int, int], tuple[float, dict]] = {}  # (server id, user id) -> (fetched at, profile)
+        self._games: dict[int, tuple[tuple, list[dict], set[int]]] = {}  # server id -> (made for, games, people in them)
         self._refreshing: set[tuple[int, int]] = set()
         self._shown: dict[int, set[int]] = {}  # guild id -> everyone the catalog shows, whose status the page may ask for
         self._tokens: dict[str, tuple[int, float]] = {}  # access token -> (user id, valid until)
@@ -168,26 +171,9 @@ class CatalogSite:
         return guild
 
     async def catalog(self, guild) -> tuple[list[dict], dict[str, dict]]:
-        """All games of `guild`, plus profile info for everyone who added, wants or is mentioned in one."""
-        # Games only: a reel shows once it's linked to a game, as a clip on that game's card (unlinked reels are
-        # often not about a game at all, e.g. a /backfill of a channel where people post all sorts of reels)
-        rows = self.bot.db.query(guild.id, source="games") if guild else []
-        played, before_rule = self.bot.db.played_map(), self.bot.db.played_before_rule()
-        recent = self.bot.db.recent_players(int(time.time()) - RECENT_DAYS * 86400)  # the "recent activity" feed
-        ids = set()
-        for r in rows:
-            r["recent"] = [{"id": str(uid), "at": at} for uid, at in recent.get(r["id"], [])]
-            ids.update(uid for uid, _ in recent.get(r["id"], []))
-            r["interested"] = [{"id": str(uid), "name": name} for uid, name in self.bot.db.interested(r["id"])]
-            r["players"] = [{"id": str(uid), "name": name} for uid, name in self.bot.db.players(r["id"])]
-            r["ratings"] = self.ratings(r)
-            r["refunds"] = [{"id": str(uid), "name": name} for uid, name in self.bot.db.refunds(r["id"])]
-            r.update(self.played(played.get(r["id"])), played_before_rule=r["id"] in before_rule)
-            ids.update(int(p["id"]) for p in r["interested"] + r["players"] + r["refunds"] + r["ratings"])
-            ids.update(int(uid) for uid in r["played_by"])
-            if r["added_by"]:
-                ids.add(r["added_by"])
-            ids.update(int(uid) for uid in MENTION_RE.findall(r["note"] or ""))
+        """All games of `guild`, plus profile info for everyone who added, wants or is mentioned in one. The games
+        are shared: don't change them."""
+        rows, ids = self.games(guild)
         users = await self.users(guild, ids)
         if guild:
             self._shown[guild.id] = ids
@@ -196,6 +182,38 @@ class CatalogSite:
         # (copies, so the cached profiles stay as they were)
         return rows, {uid: {**u, "achievements": achievements.earned(self.bot.db, guild.id, int(uid)) if guild else [],
                             "status": status.get(uid)} for uid, u in users.items()}
+
+    def games(self, guild) -> tuple[list[dict], set[int]]:
+        """The server's games as the page shows them, and everyone in them: built once and shared by every open
+        page until the catalog changes (every page asks for them again when it does, all at once)."""
+        made_for = (self.bot.db.version, int(time.time() // GAMES_CACHE_SECONDS))
+        cached = self._games.get(guild.id) if guild else None
+        if cached and cached[0] == made_for:
+            return cached[1], cached[2]
+        # Games only: a reel shows once it's linked to a game, as a clip on that game's card (unlinked reels are
+        # often not about a game at all, e.g. a /backfill of a channel where people post all sorts of reels)
+        rows = self.bot.db.query(guild.id, source="games") if guild else []
+        played, before_rule = self.bot.db.played_map(), self.bot.db.played_before_rule()
+        recent = self.bot.db.recent_players(int(time.time()) - RECENT_DAYS * 86400)  # the "recent activity" feed
+        details = self.bot.db.game_details(guild.id) if guild else {}
+        people = lambda key, eid: [{"id": str(uid), "name": name} for uid, name in details[key].get(eid, ())]
+        ids = set()
+        for r in rows:
+            r["recent"] = [{"id": str(uid), "at": at} for uid, at in recent.get(r["id"], [])]
+            ids.update(uid for uid, _ in recent.get(r["id"], []))
+            r["interested"] = people("interested", r["id"])
+            r["players"] = people("players", r["id"])
+            r["ratings"] = self.ratings(r, details)
+            r["refunds"] = people("refunds", r["id"])
+            r.update(self.played(played.get(r["id"])), played_before_rule=r["id"] in before_rule)
+            ids.update(int(p["id"]) for p in r["interested"] + r["players"] + r["refunds"] + r["ratings"])
+            ids.update(int(uid) for uid in r["played_by"])
+            if r["added_by"]:
+                ids.add(r["added_by"])
+            ids.update(int(uid) for uid in MENTION_RE.findall(r["note"] or ""))
+        if guild:
+            self._games[guild.id] = (made_for, rows, ids)
+        return rows, ids
 
     def status_of(self, guild, ids) -> dict[str, str]:
         """online, idle, dnd or offline, as Discord shows it, for those of `ids` still in the server.
@@ -206,17 +224,22 @@ class CatalogSite:
         members = ((uid, guild.get_member(uid)) for uid in ids) if guild else ()
         return {str(uid): "offline" if str(m.status) == "invisible" else str(m.status) for uid, m in members if m}
 
-    def ratings(self, entry) -> list[dict]:
+    @staticmethod
+    def ratings(entry, details: dict) -> list[dict]:
         """The game's ratings. "played": the bot saw them playing it in Discord, or Steam has hours of it (or
         its demo) for them; "minutes": their Steam playtime, or else the time the bot saw them playing it in
-        Discord ("tracked": true), which is all there is for Battle.net games."""
-        seen = self.bot.db.seen_in_game(entry["id"])
+        Discord ("tracked": true), which is all there is for Battle.net games. `details`: Database.game_details()."""
+        seen = details["seen"].get(entry["id"], set())
         appids = [int(entry["key"].split(":")[1])] if entry["key"].startswith("steam:") else []
         appids += [entry["past_demo_appid"]] if entry["past_demo_appid"] else []  # its demo, even a removed one
-        minutes, tracked = self.bot.db.playtime(appids), self.bot.db.tracked_playtime(entry["id"])
+        minutes: dict[int, int] = {}
+        for appid in appids:
+            for uid, m in details["playtime"].get(appid, {}).items():
+                minutes[uid] = minutes.get(uid, 0) + m
+        tracked = details["tracked"].get(entry["id"], {})
         return [{"id": str(uid), "stars": stars, "played": uid in seen or uid in minutes,
                  "minutes": minutes.get(uid) or tracked.get(uid, 0), "tracked": not minutes.get(uid) and uid in tracked}
-                for uid, stars in self.bot.db.ratings(entry["id"])]
+                for uid, stars in details["ratings"].get(entry["id"], ())]
 
     @staticmethod
     def played(p: dict | None) -> dict:
@@ -535,7 +558,8 @@ class CatalogSite:
         if entry["status"] not in ("played", "demo") and member.id not in self.bot.db.played_by(entry["id"]):
             raise web.HTTPBadRequest(text="Only games you played (or played demos) can be rated")
         self.bot.db.set_rating(entry["id"], member.id, member.display_name, stars)
-        return web.json_response({"ratings": self.ratings(entry), **self.played_reply(entry["id"])})
+        details = self.bot.db.game_details(entry["guild_id"])
+        return web.json_response({"ratings": self.ratings(entry, details), **self.played_reply(entry["id"])})
 
     async def refund(self, request: web.Request) -> web.Response:
         """The signed-in member says they refunded the game on Steam (or takes that back)."""

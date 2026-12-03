@@ -27,6 +27,9 @@ def page_data(rows: list[dict]) -> list[dict]:
         for k in ("played_by", "played_auto", "not_played"):
             d[k] = d[k] or []
         d["added_by"] = str(d["added_by"]) if d["added_by"] else None  # Discord ids are too big for JS numbers
+    for d, r in zip(data, rows):
+        # From a /steam import: listed after the games people brought in themselves, and not counted as theirs
+        d["imported"] = bool(r.get("import_id"))
     return data
 
 

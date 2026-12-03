@@ -239,7 +239,8 @@ class SimSite(CatalogSite):
         return web.Response(text=PAGE.format(body=body), content_type="text/html")
 
     def steam_page(self, uid: int, admin: bool, text: str, view=None):
-        """A private reply to /steam import, with its buttons as links. ?admin=1: as if they were a server admin."""
+        """A private reply to /steam import, with its buttons as links. ?admin=1: as if they were a server admin
+        (who can undo anyone's import)."""
         query = "?admin=1" if admin else ""
         buttons = [(view.add.label, "add"), ("Cancel", "cancel")] if isinstance(view, B.ImportPreview) else [
             (b.item.label, f"{b.action}-{b.import_id}") for b in (view.children if view else ())]
@@ -247,21 +248,17 @@ class SimSite(CatalogSite):
                         f'{html.escape(label)}</a>' for n, (label, action) in enumerate(buttons))
         other = (f'<a href="/sim/steam/{uid}">Run it as a member</a>' if admin
                  else f'<a href="/sim/steam/{uid}?admin=1">Run it as an admin</a>')
-        waiting = db.open_import(GUILD_ID)
-        request_post = (f'<div class="who">The request (in the admins\' channel, or where the command was used)</div>'
-                        f'<div class="box" style="border-color:#f0b232"><p>{markdown(B.request_text(waiting))}</p></div>'
-                        if waiting and waiting["status"] == "waiting" else "")
         body = (f'<p><a href="/sim">← Pick someone else</a> · <a href="/sim/as/{uid}">Catalog as them</a> · {other}</p>'
                 f'<form action="/sim/steam/{uid}"><h4>/steam import</h4><input name="profile" size="50" '
                 f'placeholder="profile (optional)">{"<input type=hidden name=admin value=1>" if admin else ""} '
                 '<button class="btn blue" style="border:0">Run</button></form>'
                 f'<div class="who">Only {html.escape(Member(uid).display_name)} sees this</div><div class="box" '
-                f'style="border-color:#5865f2"><p>{markdown(text)}</p><div class="row">{links}</div></div>{request_post}')
+                f'style="border-color:#5865f2"><p>{markdown(text)}</p><div class="row">{links}</div></div>')
         return web.Response(text=PAGE.format(body=body), content_type="text/html")
 
     async def sim_steam(self, request):
         uid, admin = int(request.match_info["uid"]), "admin" in request.query
-        text, view = await B.import_reply(GUILD_ID, uid, request.query.get("profile") or None, admin)
+        text, view = await B.import_reply(GUILD_ID, uid, request.query.get("profile") or None)
         if isinstance(view, B.ImportPreview):
             self.previews[uid] = view
         return self.steam_page(uid, admin, text, view)
@@ -272,17 +269,12 @@ class SimSite(CatalogSite):
         action, _, number = request.match_info["action"].partition("-")
         if number.isdecimal():
             import_id = int(number)
-            imp = db.get_import(import_id)
-            if action in ("approve", "decline"):
-                _, text = B.decide_request(GUILD_ID, uid, Member(uid).display_name, admin, import_id, action == "approve")
-                return self.steam_page(uid, admin, text)
             if action == "undo":
                 return self.steam_page(uid, admin, B.undo_import(GUILD_ID, uid, admin, import_id))
+            imp = db.get_import(import_id)
             if not imp or imp["user_id"] != uid:
                 return self.steam_page(uid, admin, B.NOT_YOUR_IMPORT)
-            if action == "cancel":
-                db.set_import(import_id, "cancelled", only_from=("waiting",))
-            elif action == "drop":
+            if action == "drop":
                 db.drop_import_list(import_id)
             elif action == "continue" and not db.open_import(GUILD_ID) and db.resume_import(import_id):
                 B.bot.run_in_background(import_id)
@@ -291,14 +283,12 @@ class SimSite(CatalogSite):
         view = self.previews.pop(uid, None)
         if action != "add" or not view:
             return self.steam_page(uid, admin, "Cancelled. Nothing was added.")
-        state = B.import_state(GUILD_ID, uid, admin)
+        state = B.import_state(GUILD_ID, uid)
         if state:
             return self.steam_page(uid, admin, *state)
-        import_id = db.create_import(GUILD_ID, uid, Member(uid).display_name, "running" if view.admin else "waiting",
-                                     view.plan, int(time.time()))
-        if view.admin:
-            B.bot.run_in_background(import_id)
-        return self.steam_page(uid, admin, *B.import_state(GUILD_ID, uid, admin))
+        import_id = db.create_import(GUILD_ID, uid, Member(uid).display_name, "running", view.plan, int(time.time()))
+        B.bot.run_in_background(import_id)
+        return self.steam_page(uid, admin, *B.import_state(GUILD_ID, uid))
 
     async def sim_gotg(self, request, notes: list[tuple[str, str]] = ()):
         """Today's #GOTG post as the bot would send it at 16:30 (picked now on the copy if it hasn't been yet)."""

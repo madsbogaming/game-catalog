@@ -402,8 +402,8 @@ def is_call_of_duty(meta: dict) -> bool:
 IMPORT_PAUSE = 2
 IMPORT_RETRY_PAUSE = 60
 IMPORT_MAX_MISSES = 3  # this many games in a row without an answer: stop, the person can go on later
+IMPORT_SHOW_EVERY = 25  # open catalog pages reload after this many imported games (and at the end), not after each one
 IMPORT_EVERY = 24 * 3600  # each person can ask for one import a day per server (going on with one doesn't count)
-REQUEST_DAYS = 7  # a request no admin answered goes after this long
 
 
 class TurnedAway(Exception):
@@ -477,9 +477,9 @@ class GameBot(commands.Bot):
         self.settings = Settings(self.db, DEFAULTS, self.channel_guild)  # each server's channels and admins
         self._titles: dict[int, tuple[float, dict[str, int]]] = {}  # guild -> (built at, normalized title -> entry id)
         self._imports: dict[int, asyncio.Task] = {}  # running /steam imports, by import id
-        # The person's latest private reply about each import ("Ask an admin", Add or Continue), so news about it can
-        # go there (only while the bot runs)
-        self._request_replies: dict[int, discord.Interaction] = {}
+        # The person's latest private reply about each import (Add or Continue), so news about it can go there (only
+        # while the bot runs)
+        self._replies: dict[int, discord.Interaction] = {}
         self._catching_up = False
         self._connected = False  # to Discord right now (the heartbeat only counts that time as "online")
         self._last_uptime_ping = 0.0
@@ -501,7 +501,7 @@ class GameBot(commands.Bot):
         self.add_dynamic_items(GotgFormButton)  # "I'm in…" on the #GOTG posts
         self.add_dynamic_items(GotgInButton)  # the per-game "I'm in" on posts from before the form
         self.add_dynamic_items(SetupButton)  # "Set up" on the welcome message
-        self.add_dynamic_items(ImportButton)  # Approve, Decline, Continue, Undo... for /steam import
+        self.add_dynamic_items(ImportButton)  # Continue, Drop the rest, Undo for /steam import
         stopped = self.db.stop_unfinished_imports()
         if stopped:
             log.info("%d /steam import(s) stopped when the bot went off; they can be continued", stopped)
@@ -517,7 +517,6 @@ class GameBot(commands.Bot):
         self.played_rule.start()
         self.post_gotg.start()
         self.tidy_members.start()
-        self.expire_requests.start()
         if PUBLIC_URL:  # fixed address: nothing to start, and the Activity URL mapping never changes
             self.site.public_url = PUBLIC_URL
             log.info("Public catalog URL: %s", PUBLIC_URL)
@@ -684,7 +683,7 @@ class GameBot(commands.Bot):
         self.db.set_guild_meta(guild_id, "allowed_apps", json.dumps(sorted(self.allowed_apps(guild_id) | {appid})))
 
     def add_steam(self, guild_id: int, appid: int, meta: dict, origin: dict) -> dict:
-        entry = self.db.insert(guild_id, key=f"steam:{appid}", kind="steam",
+        entry = self.db.insert(guild_id, key=f"steam:{appid}", kind="steam", quietly="import_id" in origin,
                                url=f"https://store.steampowered.com/app/{appid}/", **origin, **stored_fields(meta))
         log.info("Archived Steam app %s (%s)", appid, entry["title"])
         # The new game counts for "playing" straight away, also for anyone already in it right now
@@ -720,10 +719,6 @@ class GameBot(commands.Bot):
         # Only its own: after a stop, "Continue" may already have started the next one
         task.add_done_callback(lambda t: self._imports.get(import_id) is t and self._imports.pop(import_id))
 
-    @tasks.loop(hours=1)
-    async def expire_requests(self):
-        self.db.expire_requests(int(time.time()) - REQUEST_DAYS * 86400)
-
     def active_import(self, import_id: int) -> dict | None:
         """The import while it should go on: not undone, its person still in the server, and so is the bot."""
         imp = self.db.get_import(import_id)
@@ -732,7 +727,7 @@ class GameBot(commands.Bot):
 
     async def run_import(self, import_id: int, progress=None):
         appids = self.db.get_import(import_id)["appids"]
-        status, misses = "stopped", 0
+        status, misses, unshown = "stopped", 0, 0
 
         async def report():
             try:
@@ -748,6 +743,10 @@ class GameBot(commands.Bot):
                 if result is None:
                     break
                 self.db.import_checked(import_id, appid, result)
+                unshown += result == "added"
+                if unshown >= IMPORT_SHOW_EVERY:
+                    self.db.show_changes()
+                    unshown = 0
                 misses = misses + 1 if result == "failed" else 0
                 if misses >= IMPORT_MAX_MISSES:
                     log.warning("/steam import %d stopped: Steam doesn't answer", import_id)
@@ -761,6 +760,8 @@ class GameBot(commands.Bot):
         finally:
             # Only while it's running: one that was undone in the meantime stays undone
             self.db.set_import(import_id, status, only_from=("running",))
+            if unshown:
+                self.db.show_changes()
             imp = self.db.get_import(import_id)
             log.info("/steam import %d %s: %d of %d checked, %d added, %d rejected, %d failed", import_id,
                      *(imp[k] for k in ("status", "checked", "total", "added", "rejected", "failed")))
@@ -1504,7 +1505,10 @@ class GameBot(commands.Bot):
         self.db.saw_game(entry_id, member.id, now)  # their rating of it shows a "played" badge
         if member.id not in {uid for uid, _ in self.db.players(entry_id)}:
             self.db.set_playing(entry_id, member.id, member.display_name, True, now, by_bot=True)
-            self.db.add_interest(entry_id, member.id, member.display_name)
+            # Playing a game from someone's /steam import doesn't mean wanting to play it together: most of a library
+            # is played alone. Wanting it is up to them (the hours and the "played" still count)
+            if not self.db.get(entry_id)["import_id"]:
+                self.db.add_interest(entry_id, member.id, member.display_name)
             log.info("%s is playing %s (seen on %s), marked as playing", member.display_name, name, via)
         else:
             self.db.still_playing(entry_id, member.id, now)
@@ -2090,6 +2094,7 @@ async def random_game(interaction: discord.Interaction, genre: str | None = None
                       include_played: bool = False):
     rows = bot.db.query(interaction.guild_id, genre=genre, coop=coop_only, source="games",
                         status=None if include_played else ("want", "demo"))
+    rows = [r for r in rows if r["interest"] or not r["import_id"]]  # not a /steam import's games nobody wants
     if not rows:
         return await interaction.response.send_message("No games match that.", ephemeral=True)
     await RandomView(interaction.user.id, rows).send(interaction)
@@ -2365,7 +2370,7 @@ async def own_steam_id(user_id: int, profile: str | None) -> tuple[str | None, s
 
 
 def can_go_on(imp: dict) -> bool:
-    """It was approved (or started by an admin), and some of its games are still to be looked up."""
+    """Some of its games are still to be looked up."""
     return imp["status"] in ("stopped", "done") and bool(imp["appids"])
 
 
@@ -2378,77 +2383,37 @@ def import_buttons(*buttons: tuple[str, int]) -> ui.View | None:
     return view
 
 
-def import_state(guild_id: int, user_id: int, admin: bool) -> tuple[str, ui.View | None] | None:
-    """What /steam import shows instead of a new preview: the server's open request or import, or how this person's
-    last one went. None when they can ask for a new one. Admins can answer a waiting request from here too, in case
-    its message was deleted."""
-    bot.db.expire_requests(int(time.time()) - REQUEST_DAYS * 86400)
+def import_state(guild_id: int, user_id: int) -> tuple[str, ui.View | None] | None:
+    """What /steam import shows instead of a new preview: the import running in the server, or how this person's last
+    one went. None when they can start a new one."""
     imp = bot.db.open_import(guild_id)
     if imp:
-        mine = imp["user_id"] == user_id
-        if imp["status"] == "waiting":
-            buttons = [("approve", imp["id"]), ("decline", imp["id"])] if admin else []
-            if mine:
-                return import_text(imp), import_buttons(*buttons, ("cancel", imp["id"]))
-            if admin:
-                return request_text(imp), import_buttons(*buttons)
-            return "Someone else's Steam import is waiting for an admin. Try again later.", None
-        if mine:
+        if imp["user_id"] == user_id:
             return import_text(imp), None
         return ("Someone else's Steam import is running here: "
                 f"{imp['checked']} of {imp['total']} checked. Try again when it's done."), None
-    last = next(iter(bot.db.imports(guild_id, user_id)), None)
+    last = bot.db.last_import(guild_id, user_id)
     if not last:
         return None
     again = last["started_at"] + IMPORT_EVERY
     if can_go_on(last):
-        # A list that never gets done mustn't block them for good: after a day they can drop it and ask for a new one
+        # A list that never gets done mustn't block them for good: after a day they can drop it and start a new one
         drop = [("drop", last["id"])] if time.time() >= again else []
         undo = [("undo", last["id"])] if last["added"] else []
         return import_text(last), import_buttons(("continue", last["id"]), *drop, *undo)
     if time.time() < again:
-        return f"{import_text(last)}\n-# You can ask for another import <t:{again}:R>.", import_view(last)
+        return f"{import_text(last)}\n-# You can start another import <t:{again}:R>.", import_view(last)
     return None
 
 
-def by_admin(imp: dict, what: str = "Approved") -> str:
-    return f"{what} by {discord.utils.escape_markdown(imp['decided_by_name'])}. " if imp["decided_by_name"] else ""
-
-
-def request_text(imp: dict) -> str:
-    """The request as the admins see it, before and after one of them answers it. It never says which games or which
-    Steam account."""
-    name = discord.utils.escape_markdown(imp["user_name"] or "Someone who left")
-    if imp["status"] == "waiting":
-        games = len(bot.db.query(imp["guild_id"], source="games"))
-        return (f"**{name} wants to add games from their Steam library**\n"
-                f"About {games_text(imp['likely'])} would be added ({imp['total']} to check). "
-                f"The catalog has {games} now.\n"
-                "-# Every game still has to fit the catalog's rules. Admins can undo it with `/steam undo`.")
-    answer = {"declined": (by_admin(imp, "Declined") or "Declined. ") + "Nothing was added.",
-              "cancelled": "The request was cancelled. Nothing was added.",
-              "expired": f"No admin answered within {REQUEST_DAYS} days. Nothing was added.",
-              "undone": "The import was undone."}
-    return f"**{name}'s Steam import**\n" + (
-        answer.get(imp["status"]) or (by_admin(imp) or "Approved. ") + "The import has started.")
-
-
 def import_text(imp: dict) -> str:
-    """How a person's own request or import is going, or how it went."""
-    if imp["status"] == "waiting":
-        return ("Sent to the admins. Nothing is added until one of them approves it.\n"
-                "-# Run `/steam import` to see the answer, or to cancel the request. "
-                f"It expires after {REQUEST_DAYS} days.")
+    """How a person's own import is going, or how it went."""
     if imp["status"] == "running":
-        return (f"{by_admin(imp)}Adding games: {imp['checked']} of {imp['total']} checked, {imp['added']} added. "
+        return (f"Adding games: {imp['checked']} of {imp['total']} checked, {imp['added']} added. "
                 "This can take several minutes, and you can close Discord.\n"
                 "-# Run `/steam import` again to see how far it is, or the result if this message stops updating.")
-    ended = {"declined": (by_admin(imp, "Declined") or "Your request was declined. ") + "Nothing was added.",
-             "cancelled": "Your request was cancelled. Nothing was added.",
-             "expired": f"No admin answered your request within {REQUEST_DAYS} days. Nothing was added.",
-             "undone": "Your last Steam import was undone."}
-    if imp["status"] in ended:
-        return ended[imp["status"]]
+    if imp["status"] == "undone":
+        return "Your last Steam import was undone."
     lines = [f"**Added {games_text(imp['added'])} from your Steam library**"]
     if imp["status"] == "stopped":
         left = imp["total"] - imp["checked"]
@@ -2460,8 +2425,7 @@ def import_text(imp: dict) -> str:
     if imp["failed"]:
         lines.append(f"Steam didn't answer for {games_text(imp['failed'])}.")
     if can_go_on(imp):
-        lines.append("Press Continue to go on. It doesn't need a new approval.\n"
-                     "-# If you don't see the button, run `/steam import`.")
+        lines.append("Press Continue to go on.\n-# If you don't see the button, run `/steam import`.")
     return "\n".join(lines)
 
 
@@ -2481,113 +2445,39 @@ def import_progress(interaction: discord.Interaction):
     return progress
 
 
-ONLY_ADMINS_DECIDE = "Only the server's admins can approve or decline Steam imports."
 NOT_YOUR_IMPORT = "Only the person whose import it is can do that."
-
-
-def decide_request(guild_id: int, admin_id: int, admin_name: str, admin: bool, import_id: int,
-                   approve: bool) -> tuple[bool, str]:
-    """An admin's answer to a request. -> (whether the request's message should now show it, the text). An approved
-    import still has to be started (GameBot.run_in_background)."""
-    if not admin:
-        return False, ONLY_ADMINS_DECIDE
-    imp = bot.db.get_import(import_id)
-    if not imp or imp["guild_id"] != guild_id:
-        return False, "That request is no longer there."
-    bot.db.expire_requests(int(time.time()) - REQUEST_DAYS * 86400)
-    if bot.db.decide_import(import_id, approve, admin_id, admin_name):
-        log.info("%s %s /steam import %d in %s", admin_name, "approved" if approve else "declined", import_id, guild_id)
-        if approve:
-            reply = live_reply(import_id)  # the person's reply shows the progress, while it still can
-            bot.run_in_background(import_id, import_progress(reply) if reply else None)
-    return True, request_text(bot.db.get_import(import_id))
 
 
 def live_reply(import_id: int) -> discord.Interaction | None:
     """The person's latest private reply about this import, while Discord still lets it be changed."""
-    reply = bot._request_replies.get(import_id)
+    reply = bot._replies.get(import_id)
     return reply if reply and not reply.is_expired() else None
 
 
-def answer_text(imp: dict, guild_name: str) -> str:
-    """The DM telling the person an admin's answer to their request."""
-    where = discord.utils.escape_markdown(guild_name)
-    if imp["status"] == "declined":
-        return f"Your Steam import in **{where}** was {by_admin(imp, 'declined').strip() or 'declined.'} Nothing was added."
-    return (f"Your Steam import in **{where}** was {by_admin(imp, 'approved').strip() or 'approved.'} Adding games now. "
-            f"Run `/steam import` in **{where}** to see how far it is.")
-
-
-async def tell_requester(import_id: int, dm: str | None = "answer"):
-    """News about someone's import: show it in their private reply if that can still be changed, or else DM them
-    `dm` ("answer": an admin's answer to their request; None: no DM). Nobody else sees either. With DMs closed they
-    can still find out with /steam import."""
+async def tell_undone(import_id: int, undoer_id: int, undoer_name: str):
+    """The person's private reply shows their import was undone, if it can still be changed. When someone else (an
+    admin) undid it and it can't, the bot DMs them. Nobody else sees either; with DMs closed, /steam import shows it."""
     imp = bot.db.get_import(import_id)
     reply = live_reply(import_id)
-    if not imp or imp["status"] not in ("running", "stopped", "done"):  # nothing more can happen to it
-        bot._request_replies.pop(import_id, None)
-    if not imp or not imp["user_id"]:
+    bot._replies.pop(import_id, None)  # nothing more can happen to it
+    if not imp or imp["status"] != "undone" or not imp["user_id"]:
         return
     if reply:
         try:
-            return await reply.edit_original_response(content=bot.command_refs(import_text(imp)), view=import_view(imp))
+            return await reply.edit_original_response(content=bot.command_refs(import_text(imp)), view=None)
         except discord.HTTPException:
-            pass  # dismissed or gone: a DM it is
-    if dm is None:
+            pass  # dismissed or gone
+    if imp["user_id"] == undoer_id:
         return
     guild = bot.get_guild(imp["guild_id"])
-    where = guild.name if guild else "the server"
+    where = discord.utils.escape_markdown(guild.name if guild else "the server")
     try:
         user = bot.get_user(imp["user_id"]) or await bot.fetch_user(imp["user_id"])
-        await user.send(bot.command_refs(answer_text(imp, where) if dm == "answer"
-                                       else dm.format(where=discord.utils.escape_markdown(where))))
+        await user.send(f"Your Steam import in **{where}** was undone by {discord.utils.escape_markdown(undoer_name)}. "
+                        "The games it added were removed, except ones people have since wanted, rated, played, posted "
+                        "or changed.")
     except discord.HTTPException as exc:
         log.info("Couldn't DM %s about /steam import %d (%s): /steam import shows it", imp["user_id"], import_id, exc)
-
-
-async def tell_undone(import_id: int, undoer_id: int, undoer_name: str):
-    """Their reply shows it was undone; when someone else (an admin) undid it, a DM says so if the reply can't."""
-    imp = bot.db.get_import(import_id)
-    if not imp or imp["status"] != "undone" or imp["user_id"] == undoer_id:
-        return await tell_requester(import_id, dm=None)
-    who = discord.utils.escape_markdown(undoer_name).replace("{", "{{").replace("}", "}}")
-    await tell_requester(import_id, dm=f"Your Steam import in **{{where}}** was undone by {who}. The games it added were "
-                                      "removed, except ones people have since wanted, rated, played, posted or changed.")
-
-
-async def update_request(imp: dict, skip_message: int | None = None):
-    """Show the answer on the request's message, when it was given somewhere else."""
-    if not imp["message_id"] or imp["message_id"] == skip_message:
-        return
-    channel = bot.get_channel(imp["channel_id"])
-    try:
-        if channel:
-            await channel.get_partial_message(imp["message_id"]).edit(
-                content=bot.command_refs(request_text(imp)), view=None)
-    except discord.HTTPException:
-        pass  # it was deleted, or can't be reached: its buttons say how it went when they're pressed
-
-
-class NoRequestChannel(Exception):
-    """The admins' channel for requests is gone, or the bot can't post in it."""
-
-
-async def post_request(interaction: discord.Interaction, import_id: int):
-    """In the channel from /setup post, or else where the command was used. When that channel was picked but doesn't
-    work, it's never posted somewhere else instead: the admins may have picked it to keep requests private."""
-    text = bot.command_refs(request_text(bot.db.get_import(import_id)))
-    view = import_buttons(("approve", import_id), ("decline", import_id))
-    if bot.settings.post_channel(interaction.guild_id, "steam_requests"):
-        channel = bot.post_channel(interaction.guild, "steam_requests")
-        if channel is None:
-            raise NoRequestChannel
-        try:
-            message = await channel.send(text, view=view)
-        except discord.Forbidden as exc:
-            raise NoRequestChannel from exc
-    else:
-        message = await interaction.followup.send(text, view=view, ephemeral=False, wait=True)
-    bot.db.set_import_message(import_id, message.channel.id, message.id)
 
 
 def undo_import(guild_id: int, user_id: int, admin: bool, import_id: int) -> str:
@@ -2612,14 +2502,13 @@ def is_server_admin(interaction: discord.Interaction) -> bool:
 
 class ImportButton(ui.DynamicItem[ui.Button], template=r"steam-import:(?P<action>[a-z]+):(?P<id>\d+)"):
     """Every button about one import. Dynamic, so they still work after the bot restarts. Who may press what is
-    checked on every press, as a request can be in a channel everyone sees."""
+    checked on every press."""
 
-    LABELS = {"approve": "Approve", "decline": "Decline", "cancel": "Cancel request", "continue": "Continue",
-              "drop": "Drop the rest", "undo": "Undo this import"}
+    LABELS = {"continue": "Continue", "drop": "Drop the rest", "undo": "Undo this import"}
 
     def __init__(self, action: str, import_id: int):
         self.action, self.import_id = action, import_id
-        style = discord.ButtonStyle.primary if action in ("approve", "continue") else discord.ButtonStyle.secondary
+        style = discord.ButtonStyle.primary if action == "continue" else discord.ButtonStyle.secondary
         super().__init__(ui.Button(label=self.LABELS.get(action, action), style=style,
                                    custom_id=f"steam-import:{action}:{import_id}"))
 
@@ -2633,43 +2522,30 @@ class ImportButton(ui.DynamicItem[ui.Button], template=r"steam-import:(?P<action
         async def show(text: str, view: ui.View | None = None):
             await interaction.response.edit_message(content=bot.command_refs(text), view=view)
 
-        if self.action in ("approve", "decline"):
-            before = bot.db.get_import(self.import_id)
-            changed, text = decide_request(gid, user.id, user.display_name, admin, self.import_id,
-                                           self.action == "approve")
-            if not changed:
-                return await interaction.response.send_message(text, ephemeral=True)
-            await show(text)
-            await update_request(bot.db.get_import(self.import_id), interaction.message.id)
-            if before["status"] == "waiting" and bot.db.get_import(self.import_id)["decided_by"] == user.id:
-                await tell_requester(self.import_id)  # answered just now, not before
-            return
+        if self.action not in self.LABELS:  # Approve, Decline or Cancel request, from when imports needed an admin
+            return await interaction.response.send_message(
+                "This button no longer works: imports don't need an admin's approval any more.", ephemeral=True)
         if self.action == "undo":
             await show(undo_import(gid, user.id, admin, self.import_id))
             return await tell_undone(self.import_id, user.id, user.display_name)
         imp = bot.db.get_import(self.import_id)
         if not imp or imp["guild_id"] != gid or imp["user_id"] != user.id:
             return await interaction.response.send_message(NOT_YOUR_IMPORT, ephemeral=True)
-        if self.action == "cancel":
-            bot.db.set_import(imp["id"], "cancelled", only_from=("waiting",))
-            imp = bot.db.get_import(imp["id"])
-            await show(import_text(imp), import_view(imp))
-            await update_request(imp)
-        elif self.action == "drop":
+        if self.action == "drop":
             bot.db.drop_import_list(imp["id"])
             await show("Dropped the rest of the list. The games already added stay. "
-                       "Run `/steam import` to ask for a new import.")
+                       "Run `/steam import` to start a new import.")
         elif self.action == "continue":
             if bot.db.open_import(gid) or not bot.db.resume_import(imp["id"]):
-                text, view = import_state(gid, user.id, admin) or ("There's nothing left to go on with. "
-                                                                   "Run `/steam import` again.", None)
+                text, view = import_state(gid, user.id) or ("There's nothing left to go on with. "
+                                                            "Run `/steam import` again.", None)
                 return await show(text, view)
             bot.run_in_background(imp["id"], import_progress(interaction))
-            bot._request_replies[imp["id"]] = interaction
+            bot._replies[imp["id"]] = interaction
             await show(import_text(bot.db.get_import(imp["id"])))
 
 
-def plan_text(plan: dict, admin: bool, private_requests: bool) -> str:
+def plan_text(plan: dict) -> str:
     rest = plan["library"] - plan["known"] - len(plan["appids"])
     return "\n".join([
         "**Add games from your Steam library?**",
@@ -2678,24 +2554,18 @@ def plan_text(plan: dict, admin: bool, private_requests: bool) -> str:
         f"{plan['known']} already in the catalog",
         f"{rest} don't look playable together online, or aren't on the store",
         "-# Each game still gets the full catalog check, so the final number can differ. Anyone who can open "
-        "the catalog sees the games and that you added them. Adding a game doesn't mark it as wanted or owned.",
-        "-# You're an admin, so it starts right away." if admin else
-        "-# An admin has to approve this first. They'll see your name and these numbers, but not your Steam profile "
-        "or the list of games." + ("" if private_requests else
-                                   " No admin channel is set up here, so everyone in this channel sees the request.")])
+        "the catalog sees the games and that you added them. Adding a game doesn't mark it as wanted or owned."])
 
 
 class ImportPreview(ui.View):
-    """Nothing is added from here by itself: an admin's "Add" starts their own import, anyone else's "Ask an admin"
-    sends a request. Only the person who ran the command sees it (it's ephemeral)."""
+    """Nothing is added before "Add" is pressed. Only the person who ran the command sees it (it's ephemeral)."""
 
-    def __init__(self, plan: dict, steam_id: str, admin: bool):
+    def __init__(self, plan: dict, steam_id: str):
         super().__init__(timeout=600)
-        self.plan, self.steam_id, self.admin = plan, steam_id, admin
+        self.plan, self.steam_id = plan, steam_id
         self.message: discord.Message | None = None
         likely = plan["likely"]
-        self.add.label = ("Ask an admin" if not admin else
-                          f"Add about {games_text(likely)}" if likely else f"Check {games_text(len(plan['appids']))}")
+        self.add.label = f"Add about {games_text(likely)}" if likely else f"Check {games_text(len(plan['appids']))}"
 
     async def on_timeout(self):
         if self.message:
@@ -2707,42 +2577,22 @@ class ImportPreview(ui.View):
 
     @ui.button(style=discord.ButtonStyle.primary)
     async def add(self, interaction: discord.Interaction, _button: ui.Button):
-        # Checked again: another request may have come in, they may have linked another account, or they may have
-        # stopped being an admin since the preview
+        # Checked again: another import may have started, or they may have linked another account since the preview
         self.stop()
         gid, user = interaction.guild_id, interaction.user
-        admin = is_server_admin(interaction)
 
         async def show(text: str, view: ui.View | None = None):
             await interaction.response.edit_message(content=bot.command_refs(text), view=view)
 
-        state = import_state(gid, user.id, admin)
+        state = import_state(gid, user.id)
         if state:
             return await show(*state)
         if bot.db.steam_accounts().get(user.id) != self.steam_id:
             return await show(NOT_LINKED)
-        if self.admin and not admin:
-            return await show("You're no longer an admin here, so this needs an admin's approval. "
-                              "Run `/steam import` again to ask for it.")
-        import_id = bot.db.create_import(gid, user.id, user.display_name, "running" if self.admin else "waiting",
-                                         self.plan, int(time.time()))
-        imp = bot.db.get_import(import_id)
-        if self.admin:
-            bot.run_in_background(import_id, import_progress(interaction))
-            bot._request_replies[import_id] = interaction
-            return await show(import_text(imp))
-        log.info("%s asked for /steam import %d in %s", user.display_name, import_id, gid)
-        try:
-            await show(import_text(imp), import_buttons(("cancel", import_id)))
-            await post_request(interaction, import_id)
-            bot._request_replies[import_id] = interaction
-        except Exception as exc:
-            bot.db.delete_request(import_id)  # no admin can see it, so it mustn't block anyone or use up their day
-            log.warning("Couldn't post the request for /steam import %d in %s: %r", import_id, gid, exc)
-            await interaction.edit_original_response(view=None, content=bot.command_refs(
-                "I can't post in the admins' channel for Steam imports, so your request wasn't sent. Ask an admin to "
-                "check it with `/setup post`." if isinstance(exc, NoRequestChannel) else
-                "Something went wrong, so your request wasn't sent. Run `/steam import` to try again."))
+        import_id = bot.db.create_import(gid, user.id, user.display_name, "running", self.plan, int(time.time()))
+        bot.run_in_background(import_id, import_progress(interaction))
+        bot._replies[import_id] = interaction
+        await show(import_text(bot.db.get_import(import_id)))
 
     @ui.button(label="Cancel")
     async def cancel(self, interaction: discord.Interaction, _button: ui.Button):
@@ -2754,19 +2604,19 @@ class ImportPreview(ui.View):
 @app_commands.describe(profile="Your Steam profile link or SteamID (empty: the account you signed in with)")
 async def steam_import(interaction: discord.Interaction, profile: str | None = None):
     await interaction.response.defer(ephemeral=True)
-    text, view = await import_reply(interaction.guild_id, interaction.user.id, profile, is_server_admin(interaction))
+    text, view = await import_reply(interaction.guild_id, interaction.user.id, profile)
     message = await interaction.followup.send(bot.command_refs(text), view=view or discord.utils.MISSING,
                                               ephemeral=True, wait=True)
     if isinstance(view, ImportPreview):
         view.message = message
 
 
-async def import_reply(guild_id: int, user_id: int, profile: str | None, admin: bool) -> tuple[str, ui.View | None]:
-    """What /steam import answers. It only looks: nothing is asked for or added before a button is pressed."""
+async def import_reply(guild_id: int, user_id: int, profile: str | None) -> tuple[str, ui.View | None]:
+    """What /steam import answers. It only looks: nothing is added before "Add" is pressed."""
     try:
         steam_id, problem = await own_steam_id(user_id, profile)
-        state = import_state(guild_id, user_id, admin)
-        # How their import is going or went is shown even when they couldn't ask for a new one
+        state = import_state(guild_id, user_id)
+        # How their import is going or went is shown even when they couldn't start a new one
         if state and (not problem or not profile):
             return state
         if problem:
@@ -2779,8 +2629,7 @@ async def import_reply(guild_id: int, user_id: int, profile: str | None, admin: 
     if not plan["appids"]:
         return (f"Nothing new to add: {plan['known']} of the {games_text(plan['library'])} in your library "
                 "are already in the catalog, and the rest don't fit it."), None
-    private_requests = bool(bot.settings.post_channel(guild_id, "steam_requests"))
-    return plan_text(plan, admin, private_requests), ImportPreview(plan, steam_id, admin)
+    return plan_text(plan), ImportPreview(plan, steam_id)
 
 
 async def import_autocomplete(interaction: discord.Interaction, current: str) -> list[Choice]:
@@ -2823,13 +2672,7 @@ def mention_channel(channel_id: int | None) -> str:
 
 def post_place(guild: discord.Guild, kind: str) -> str:
     channel = bot.post_channel(guild, kind)
-    if channel:
-        return channel.mention
-    if kind != "steam_requests":
-        return "off"
-    if bot.settings.post_channel(guild.id, kind):
-        return "its channel is gone, so requests can't be sent: pick another one"
-    return "where `/steam import` is used"
+    return channel.mention if channel else "off"
 
 
 def setup_summary(guild: discord.Guild) -> str:

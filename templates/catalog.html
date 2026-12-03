@@ -779,11 +779,14 @@ const tagsOf = (e) => [...new Set([...(e.kind === "battlenet" ? [BNET_TAG] : [])
                                     ...(e.discount_pct ? [SALE_TAG] : []), ...(e.demo_appid ? [DEMO_TAG] : []),
                                     ...e.custom_tags, ...e.genres, ...e.tags])];
 const nullsLast = (a, b, f) => (a == null) - (b == null) || f();
+// Games from a /steam import come after the ones people posted or added themselves (idea from the feedback thread,
+// 2 December): one import adds hundreds of games at once, and they'd push everyone else's off the top
+const importedLast = (a, b) => a.imported - b.imported;
 const SORTS = {
-  newest: (a, b) => b.added_at - a.added_at,
+  newest: (a, b) => importedLast(a, b) || b.added_at - a.added_at,
   oldest: (a, b) => a.added_at - b.added_at,
   name: (a, b) => a.title.localeCompare(b.title),
-  interest: (a, b) => b.interest - a.interest || b.added_at - a.added_at,
+  interest: (a, b) => b.interest - a.interest || importedLast(a, b) || b.added_at - a.added_at,
   rating: (a, b) => nullsLast(a.review_pct, b.review_pct, () => b.review_pct - a.review_pct),
   price: (a, b) => nullsLast(a.price_cents, b.price_cents, () => a.price_cents - b.price_cents),
   price_desc: (a, b) => nullsLast(a.price_cents, b.price_cents, () => b.price_cents - a.price_cents),
@@ -842,7 +845,7 @@ let popFor = null, showTimer, pinned = false;  // pinned: opened by a click, sta
 let personFilter = null;  // { kind: "added" | "wants" | "rated", id, stars (for "rated") }
 const PERSON_FILTERS = {
   added: { icon: "playlist-add", tip: (n) => `Games ${n} added`, chip: (n) => `Added by ${n}`,
-           ok: (e, id) => e.added_by === id },
+           ok: (e, id) => e.added_by === id && !e.imported },  // a /steam import isn't games they found
   wants: { icon: "device-gamepad-2", tip: (n) => `Games ${n} wants to play`, chip: (n) => `${n} wants to play`,
            ok: (e, id) => e.interested.some((i) => i.id === id) },
   rated: { icon: "star", chip: (n, stars) => `${n} gave ${stars} star${stars === 1 ? "" : "s"}`,
@@ -869,7 +872,7 @@ function scrollToResults() {
 
 function profileHtml(id, fallbackName, game) {
   const p = person(id, fallbackName);
-  const added = DATA.filter((e) => e.added_by === id).length;
+  const added = DATA.filter((e) => e.added_by === id && !e.imported).length;
   const wants = DATA.filter((e) => e.interested.some((i) => i.id === id)).length;
   const banner = p.banner ? `background-image:url('${esc(imgUrl(p.banner))}')`
     : safeColor(p.accent) ? `background:${p.accent}` : "";
@@ -2001,9 +2004,11 @@ function render() {
   const together = DATA.filter((e) => ["want", "demo"].includes(e.status) && e.interest >= 2).length;
   const top = DATA.filter((e) => ["want", "demo"].includes(e.status)).sort((a, b) => b.interest - a.interest)[0];
   const played = DATA.filter((e) => e.status === "played").length;
-  // Top scouts: who added the most games (not the bot's free-game posts)
+  // Top scouts: who added the most games (not the bot's free-game posts, nor games from a /steam import)
   const added = {};
-  DATA.forEach((e) => { if (e.added_by && e.added_by !== CONFIG.clientId) added[e.added_by] = (added[e.added_by] || 0) + 1; });
+  DATA.forEach((e) => {
+    if (e.added_by && e.added_by !== CONFIG.clientId && !e.imported) added[e.added_by] = (added[e.added_by] || 0) + 1;
+  });
   const scouts = Object.entries(added).sort((a, b) => b[1] - a[1]).slice(0, 3);
   const podium = (place) => {
     if (!scouts[place - 1]) return "";

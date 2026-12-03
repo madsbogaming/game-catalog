@@ -1,5 +1,4 @@
-"""/steam import: adds the games in your own (verified) Steam library that fit the catalog, once an admin approves it,
-and can be undone."""
+"""/steam import: adds the games in your own (verified) Steam library that fit the catalog, and can be undone."""
 
 import asyncio
 import json
@@ -132,19 +131,14 @@ class ImportCase(unittest.TestCase):
             return await result if asyncio.iscoroutine(result) else result
         return asyncio.run(call())
 
-    def reply(self, profile=None, user=ME, admin=False):
-        return self.in_loop(B.import_reply, GUILD_A, user, profile, admin)
+    def reply(self, profile=None, user=ME):
+        return self.in_loop(B.import_reply, GUILD_A, user, profile)
 
-    def state(self, user=ME, admin=False, guild=GUILD_A):
-        return self.in_loop(B.import_state, guild, user, admin)
+    def state(self, user=ME, guild=GUILD_A):
+        return self.in_loop(B.import_state, guild, user)
 
     def actions(self, view) -> list[str]:
         return [b.action for b in view.children] if view else []
-
-    def decide(self, import_id, approve=True, admin=True, guild=GUILD_A):
-        """-> (what decide_request answers, how many imports it started)"""
-        with patch.object(B.bot, "run_in_background") as started:
-            return B.decide_request(guild, ADMIN, "Sam", admin, import_id, approve), started.call_count
 
 
 class OnlyYourOwnAccount(ImportCase):
@@ -189,12 +183,6 @@ class OnlyYourOwnAccount(ImportCase):
             self.assertEqual(self.reply()[0], B.NO_STEAM_KEY)
         self.assertEqual(self.db.imports(GUILD_A), [])
 
-    def test_preview_says_nothing_about_this_channel_when_admins_picked_one(self):
-        B.bot.settings.set_post_channel(GUILD_A, "steam_requests", 5)
-        with patch("sources.fetch_library", AsyncMock(return_value={11})), \
-                patch("sources.fetch_store_items", AsyncMock(return_value={})):
-            self.assertNotIn("everyone in this channel", self.reply()[0])
-
     def test_preview_counts_and_adds_nothing(self):
         add_steam(self.db, GUILD_A, 10)
         add_steam(self.db, GUILD_B, 11)  # another server's games don't count as known
@@ -202,13 +190,10 @@ class OnlyYourOwnAccount(ImportCase):
         with patch("sources.fetch_library", AsyncMock(return_value={10, 11, 12, 13})), \
                 patch("sources.fetch_store_items", AsyncMock(return_value=items)):
             text, view = self.reply()
-            as_admin = self.reply(admin=True)
         self.assertEqual(view.plan, {"library": 4, "known": 1, "appids": [11, 12], "likely": 1})
         self.assertIn("About 1 can be added (2 to check)", text)
-        self.assertEqual(view.add.label, "Ask an admin")
-        self.assertIn("everyone in this channel sees the request", text)
-        self.assertEqual(as_admin[1].add.label, "Add about 1 game")
-        self.assertNotIn("approve", as_admin[0])
+        self.assertEqual(view.add.label, "Add about 1 game")
+        self.assertNotIn("admin", text)
         self.assertEqual(len(self.db.query(GUILD_A)), 1)
         self.assertEqual(self.db.imports(GUILD_A), [])
 
@@ -286,131 +271,70 @@ class Importing(ImportCase):
         self.assertEqual((imp["status"], imp["added"]), ("done", 12))
         self.assertEqual(progress.await_count, 2)  # after 10 games, and at the end
 
+    def test_open_pages_reload_now_and_then_not_for_every_game(self):
+        versions = []
+        real = self.db.import_checked
+
+        def checked(*args):
+            real(*args)
+            versions.append(self.db.version)
+        with patch.object(self.db, "import_checked", checked):
+            before = self.db.version
+            imp = self.run_import({n: meta(f"Game {n}") for n in range(1, 61)})
+        self.assertEqual(imp["added"], 60)
+        self.assertEqual(len(set(versions)), 3)  # after 25 and 50 games: one version for each stretch
+        self.assertNotEqual(self.db.version, versions[-1])  # and the last 10 at the end
+        self.assertEqual(versions[0], before)  # the first 25 games don't make pages reload one by one
+        self.assertEqual(versions[0], versions[24])
+
+    def test_a_posted_game_still_reloads_pages_straight_away(self):
+        before = self.db.version
+        add_steam(self.db, GUILD_A, 1)
+        self.assertNotEqual(self.db.version, before)
+
     def test_stopped_by_a_restart(self):
         import_id = self.start()
         self.assertEqual(self.db.stop_unfinished_imports(), 1)
         self.assertEqual(self.db.get_import(import_id)["status"], "stopped")
 
 
-class Approval(ImportCase):
-    def test_nothing_runs_before_an_admin_approves(self):
-        import_id = self.start(status="waiting")
-        self.assertIsNone(B.bot.active_import(import_id))
-        imp = self.go(import_id, {1: meta()})
-        self.assertEqual((imp["status"], imp["added"]), ("waiting", 0))
-        self.assertEqual(self.db.query(GUILD_A), [])
+class OldRequests(ImportCase):
+    """Imports needed an admin's approval on 2-3 December 2026. What's left of those requests changes nothing."""
 
-    def test_only_this_servers_admins_decide(self):
-        import_id = self.start(status="waiting")
-        for approve in (True, False):
-            self.assertEqual(self.decide(import_id, approve, admin=False), ((False, B.ONLY_ADMINS_DECIDE), 0))
-            (shown, _), started = self.decide(import_id, approve, guild=GUILD_B)
-            self.assertEqual((shown, started), (False, 0))
-        self.assertEqual(self.db.get_import(import_id)["status"], "waiting")
-
-    def test_approving_starts_it_once(self):
-        import_id = self.start(status="waiting")
-        (shown, text), started = self.decide(import_id)
-        self.assertEqual((shown, started), (True, 1))
-        self.assertIn("Approved by Sam. The import has started.", text)
-        for approve in (True, False):  # pressed again, or by another admin at the same time
-            (_, text), started = self.decide(import_id, approve)
-            self.assertEqual(started, 0)
-            self.assertIn("Approved by Sam", text)
-        imp = self.go(import_id, {1: meta()})
-        self.assertEqual((imp["status"], imp["added"], imp["decided_by"], imp["appids"]), ("done", 1, ADMIN, []))
-        self.assertEqual(self.db.get_by_key(GUILD_A, "steam:1")["added_by"], ME)  # not the admin
-
-    def test_declining_adds_nothing_and_drops_the_list(self):
-        import_id = self.start(status="waiting")
-        (_, text), started = self.decide(import_id, approve=False)
-        self.assertEqual(started, 0)
-        self.assertIn("Declined by Sam. Nothing was added.", text)
-        self.assertEqual(self.decide(import_id)[1], 0)  # can't be approved any more
-        imp = self.db.get_import(import_id)
-        self.assertEqual((imp["status"], imp["appids"]), ("declined", []))
-        text, view = self.state()
-        self.assertIn("Declined by Sam. Nothing was added.", text)
-        self.assertIn("You can ask for another import", text)
-        self.assertIsNone(view)
-        self.assertEqual(B.undo_import(GUILD_A, ME, False, import_id),
-                         "That import never started, so there's nothing to undo.")
-
-    def test_cancelled_cant_be_approved(self):
-        import_id = self.start(status="waiting")
-        self.assertTrue(self.db.set_import(import_id, "cancelled", only_from=("waiting",)))
-        (_, text), started = self.decide(import_id)
-        self.assertEqual(started, 0)
-        self.assertIn("cancelled", text)
-        self.assertEqual(self.db.get_import(import_id)["appids"], [])
-
-    def test_approved_cant_be_cancelled(self):
-        import_id = self.start()
-        self.assertFalse(self.db.set_import(import_id, "cancelled", only_from=("waiting",)))
-        self.assertEqual(self.db.get_import(import_id)["appids"], [1])
-
-    def test_expires(self):
-        old = int(time.time()) - B.REQUEST_DAYS * 86400 - 1
-        import_id = self.start(status="waiting", when=old)
-        (_, text), started = self.decide(import_id)
-        self.assertEqual(started, 0)
-        self.assertIn("No admin answered", text)
-        self.assertEqual(self.db.get_import(import_id)["appids"], [])
-        self.assertIsNone(self.state())  # and they can ask again
-
-    def test_a_waiting_request_survives_a_restart(self):
+    def test_a_request_left_waiting_is_cancelled_at_start(self):
         import_id = self.start(status="waiting", appids=(1, 2))
         self.assertEqual(self.db.stop_unfinished_imports(), 0)
-        self.assertEqual(self.db.get_import(import_id)["appids"], [1, 2])
+        self.assertEqual((self.db.get_import(import_id)["status"], self.db.get_import(import_id)["appids"]),
+                         ("cancelled", []))
+        self.assertIsNone(self.state())
 
-    def test_the_request_says_who_and_how_many_but_not_which(self):
-        self.db.set_steam_account(ME, MY_STEAM)
-        import_id = self.start(status="waiting", appids=(987651, 987652))
-        text = B.request_text(self.db.get_import(import_id))
-        self.assertIn("user 1 wants to add games", text)
-        self.assertIn("2 to check", text)
-        for secret in (MY_STEAM, "987651", "987652"):
-            self.assertNotIn(secret, text)
+    def test_a_declined_request_doesnt_use_up_the_day(self):
+        for status in ("declined", "cancelled", "expired"):
+            self.start(appids=(), status=status)
+        self.assertIsNone(self.state())
+        self.assertIsNone(self.db.open_import(GUILD_A))
 
-    def test_names_cant_add_formatting(self):
-        self.db.create_import(GUILD_A, ME, "**Big** _name_", "waiting", {"appids": [1], "likely": 1, "known": 0}, 1)
-        self.assertIn("\\*\\*Big\\*\\*", B.request_text(self.db.imports(GUILD_A)[0]))
-
-    def test_who_gets_which_buttons(self):
-        self.start(status="waiting")
-        self.assertEqual(self.actions(self.state()[1]), ["cancel"])
-        self.assertEqual(self.actions(self.state(user=OTHER)[1]), [])
-        self.assertEqual(self.actions(self.state(user=ADMIN, admin=True)[1]), ["approve", "decline"])
-        self.assertEqual(self.actions(self.state(admin=True)[1]), ["approve", "decline", "cancel"])
-
-    def test_leaving_cancels_a_request_and_forgets_the_admin(self):
-        waiting = self.start(status="waiting")
-        self.db.forget_member(GUILD_A, ME)
-        imp = self.db.get_import(waiting)
-        self.assertEqual((imp["status"], imp["user_id"], imp["user_name"], imp["appids"]), ("cancelled", None, None, []))
-        decided = self.start(OTHER, status="waiting")
-        self.decide(decided)
-        self.assertIn(ADMIN, self.db.people_in(GUILD_A))
-        self.db.forget_member(GUILD_A, ADMIN)
-        imp = self.db.get_import(decided)
-        self.assertEqual((imp["decided_by"], imp["decided_by_name"], imp["status"]), (None, None, "running"))
-        self.assertNotIn(ADMIN, self.db.people_in(GUILD_A))
+    def test_they_cant_be_continued_or_undone(self):
+        for status in ("declined", "cancelled", "expired"):
+            import_id = self.start(status=status)
+            self.assertFalse(self.db.resume_import(import_id), status)
+            self.assertEqual(B.undo_import(GUILD_A, ME, True, import_id),
+                             "That import never started, so there's nothing to undo.")
 
 
 class GoingOn(ImportCase):
     def stopped(self, **kwargs) -> int:
-        """Approved, and stopped by a restart after the first of three games."""
-        import_id = self.start(appids=(1, 2, 3), status="waiting", **kwargs)
-        self.decide(import_id)
+        """Stopped by a restart after the first of three games."""
+        import_id = self.start(appids=(1, 2, 3), **kwargs)
         add_steam(self.db, GUILD_A, 1, import_id=import_id, added_by=ME)
         self.db.import_checked(import_id, 1, "added")
         self.db.stop_unfinished_imports()
         return import_id
 
-    def test_only_the_approved_games_and_only_those_left(self):
+    def test_only_the_games_on_its_list_and_only_those_left(self):
         import_id = self.stopped()
         self.assertEqual(self.actions(self.state()[1]), ["continue", "undo"])
-        self.db.set_steam_account(ME, OTHER_STEAM)  # another account changes nothing: the list was approved
+        self.db.set_steam_account(ME, OTHER_STEAM)  # another account changes nothing: its list was made at the start
         self.db.set_owned(ME, {1, 2, 3, 4, 5})
         self.assertTrue(self.db.resume_import(import_id))
         self.assertFalse(self.db.resume_import(import_id))  # pressed twice: only one starts
@@ -428,12 +352,10 @@ class GoingOn(ImportCase):
         self.assertEqual((imp["checked"], imp["added"], imp["failed"], imp["appids"]), (2, 2, 0, []))
         self.assertFalse(self.db.resume_import(import_id))
 
-    def test_undone_or_unapproved_imports_cant_go_on(self):
+    def test_undone_imports_cant_go_on(self):
         import_id = self.stopped()
         self.db.undo_import(import_id)
         self.assertFalse(self.db.resume_import(import_id))
-        for status in ("waiting", "declined", "cancelled", "expired"):
-            self.assertFalse(self.db.resume_import(self.start(status=status)), status)
 
     def test_after_a_day_the_rest_can_be_dropped(self):
         import_id = self.stopped(when=int(time.time()) - B.IMPORT_EVERY - 1)
@@ -442,18 +364,15 @@ class GoingOn(ImportCase):
         self.assertEqual(self.db.get_import(import_id)["appids"], [])
         self.assertIsNone(self.state())
 
-    def test_dropping_never_touches_a_waiting_or_running_one(self):
-        for status in ("waiting", "running"):
-            import_id = self.start(status=status)
-            self.db.drop_import_list(import_id)
-            self.assertEqual(self.db.get_import(import_id)["appids"], [1])
+    def test_dropping_never_touches_a_running_one(self):
+        import_id = self.start()
+        self.db.drop_import_list(import_id)
+        self.assertEqual(self.db.get_import(import_id)["appids"], [1])
 
 
 class Limits(ImportCase):
-    def test_one_request_or_import_at_a_time_in_each_server(self):
-        self.start(OTHER, status="waiting")
-        self.assertIn("waiting for an admin", self.state()[0])
-        self.db.set_import(1, "running", only_from=("waiting",))
+    def test_one_import_at_a_time_in_each_server(self):
+        self.start(OTHER)
         self.assertIn("Someone else's", self.state()[0])
         self.assertIsNone(self.state(guild=GUILD_B))
 
@@ -462,10 +381,10 @@ class Limits(ImportCase):
         self.db.import_checked(import_id, 1, "added")
         self.assertIn("1 of 30 checked, 1 added", self.reply()[0])
 
-    def test_one_a_day_whatever_the_answer_was(self):
-        for status in ("declined", "cancelled", "done", "undone"):
+    def test_one_a_day(self):
+        for status in ("done", "undone"):
             import_id = self.start(appids=(), status=status)
-            self.assertIn("You can ask for another import", self.state()[0], status)
+            self.assertIn("You can start another import", self.state()[0], status)
             self.assertIsNone(self.state(user=OTHER))
             self.db.conn.execute("DELETE FROM steam_imports WHERE id = ?", (import_id,))
 
@@ -485,24 +404,23 @@ class PressingButtons(ImportCase):
         self.dm = SimpleNamespace(send=AsyncMock())
         for p in (patch.object(B.bot, "get_user", return_value=self.dm),
                   patch.object(B.bot, "get_guild", lambda gid: SimpleNamespace(id=gid, name="Test *server*", members=[])),
-                  patch.dict(B.bot._request_replies, clear=True)):
+                  patch.dict(B.bot._replies, clear=True)):
             p.start()
             self.addCleanup(p.stop)
 
-    def interaction(self, user=ME, admin=False, message_id=50):
+    def interaction(self, user=ME, admin=False):
         i = MagicMock(guild_id=GUILD_A, guild=SimpleNamespace(id=GUILD_A))
         i.user = SimpleNamespace(id=user, display_name=f"user {user}")
         i.permissions.manage_messages = admin
-        i.message.id = message_id
         i.response.edit_message, i.response.send_message = AsyncMock(), AsyncMock()
         i.edit_original_response = AsyncMock()
         i.is_expired = MagicMock(return_value=False)
-        i.followup.send = AsyncMock(return_value=SimpleNamespace(id=70, channel=SimpleNamespace(id=60)))
+        i.followup.send = AsyncMock()
         return i
 
-    def press_add(self, i, admin_preview=False):
+    def press_add(self, i):
         async def press():
-            view = B.ImportPreview(self.plan, MY_STEAM, admin_preview)
+            view = B.ImportPreview(self.plan, MY_STEAM)
             with patch.object(B.bot, "run_in_background") as started:
                 await view.add.callback(i)
             return started.call_count
@@ -512,129 +430,75 @@ class PressingButtons(ImportCase):
         async def press():
             with patch.object(B.bot, "run_in_background") as started:
                 await B.ImportButton(action, import_id).callback(i)
-            self.started_with = started.call_args
             return started.call_count
         return asyncio.run(press())
 
-    def test_a_members_request_waits_where_the_command_was_used(self):
-        i = self.interaction()
-        self.assertEqual(self.press_add(i), 0)
-        imp = self.db.imports(GUILD_A)[0]
-        self.assertEqual((imp["status"], imp["channel_id"], imp["message_id"]), ("waiting", 60, 70))
-        sent = i.followup.send.call_args
-        self.assertFalse(sent.kwargs["ephemeral"])
-        self.assertEqual(self.actions(sent.kwargs["view"]), ["approve", "decline"])
-
-    def test_an_admins_own_import_starts_right_away(self):
-        i = self.interaction(ADMIN, admin=True)
-        self.db.set_steam_account(ADMIN, MY_STEAM)
-        self.assertEqual(self.press_add(i, admin_preview=True), 1)
-        self.assertEqual(self.db.imports(GUILD_A)[0]["status"], "running")
-        i.followup.send.assert_not_awaited()
-
-    def test_someone_who_stopped_being_an_admin_starts_nothing(self):
-        self.assertEqual(self.press_add(self.interaction(), admin_preview=True), 0)
-        self.assertEqual(self.db.imports(GUILD_A), [])
-
-    def test_the_admins_channel_is_used_when_its_picked(self):
-        B.bot.settings.set_post_channel(GUILD_A, "steam_requests", 5)
-        channel = SimpleNamespace(id=5, send=AsyncMock(return_value=SimpleNamespace(id=71, channel=SimpleNamespace(id=5))))
-        i = self.interaction()
-        with patch.object(B.bot, "post_channel", return_value=channel):
-            self.press_add(i)
-        channel.send.assert_awaited_once()
-        i.followup.send.assert_not_awaited()  # never in the channel everyone sees
-        self.assertEqual(self.db.imports(GUILD_A)[0]["message_id"], 71)
-
-    def test_a_broken_admins_channel_sends_nothing_and_costs_nothing(self):
-        B.bot.settings.set_post_channel(GUILD_A, "steam_requests", 5)
-        no = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
-        for channel in (None, SimpleNamespace(send=AsyncMock(side_effect=no))):
-            i = self.interaction()
-            with patch.object(B.bot, "post_channel", return_value=channel):
-                self.press_add(i)
-            i.followup.send.assert_not_awaited()
-            self.assertIn("wasn't sent", i.edit_original_response.call_args.kwargs["content"])
-            self.assertEqual(self.db.imports(GUILD_A), [])
-            self.assertIsNone(self.state())
-
-    def ask(self) -> tuple[int, MagicMock]:
-        """A member presses "Ask an admin": -> (the request, their interaction)."""
-        i = self.interaction()
+    def add(self, user=ME) -> tuple[int, MagicMock]:
+        """`user` presses Add on their preview: -> (the import, their interaction)."""
+        i = self.interaction(user)
         self.press_add(i)
-        i.edit_original_response.reset_mock()
+        i.response.edit_message.reset_mock()
         return self.db.imports(GUILD_A)[0]["id"], i
 
-    def test_the_answer_goes_to_the_private_reply_while_it_can(self):
-        import_id, asked = self.ask()
-        self.assertEqual(self.press("approve", import_id, self.interaction(ADMIN, admin=True)), 1)
-        text = asked.edit_original_response.call_args.kwargs["content"]
-        self.assertIn("Approved by user 3. Adding games: 0 of 2 checked", text)
-        self.assertIsNotNone(self.started_with.args[1])  # the same reply keeps showing the progress
-        self.dm.send.assert_not_awaited()
+    def test_add_starts_it_for_anyone_and_posts_nothing(self):
+        i = self.interaction()
+        self.assertEqual(self.press_add(i), 1)
+        imp = self.db.imports(GUILD_A)[0]
+        self.assertEqual((imp["status"], imp["user_id"], imp["appids"], imp["decided_by"]), ("running", ME, [1, 2], None))
+        self.assertIn("Adding games: 0 of 2 checked", i.response.edit_message.call_args.kwargs["content"])
+        i.followup.send.assert_not_awaited()  # nothing in the channel
 
-    def test_otherwise_one_dm(self):
-        import_id, asked = self.ask()
-        asked.is_expired.return_value = True  # 15 minutes later
-        self.press("decline", import_id, self.interaction(ADMIN, admin=True))
-        asked.edit_original_response.assert_not_awaited()
-        self.dm.send.assert_awaited_once()
-        self.assertEqual(self.dm.send.call_args.args[0],
-                         "Your Steam import in **Test \\*server\\*** was declined by user 3. Nothing was added.")
-        self.press("decline", import_id, self.interaction(ADMIN, admin=True))  # pressed again: no second DM
-        self.dm.send.assert_awaited_once()
+    def test_add_checks_again_first(self):
+        self.start(OTHER)  # someone else's import started meanwhile
+        i = self.interaction()
+        self.assertEqual(self.press_add(i), 0)
+        self.assertIn("Someone else's", i.response.edit_message.call_args.kwargs["content"])
+        self.db.conn.execute("DELETE FROM steam_imports")
+        self.db.set_steam_account(ME, OTHER_STEAM)  # linked another account since the preview
+        self.assertEqual(self.press_add(i), 0)
+        self.assertEqual(self.db.imports(GUILD_A), [])
 
-    def test_after_a_restart_an_approval_is_a_dm_too(self):
-        import_id, _ = self.ask()
-        B.bot._request_replies.clear()
-        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
-        self.assertIsNone(self.started_with.args[1])
-        self.assertIn("was approved by user 3. Adding games now.", self.dm.send.call_args.args[0])
-
-    def test_a_dismissed_reply_means_a_dm(self):
-        import_id, asked = self.ask()
-        asked.edit_original_response.side_effect = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"),
-                                                                    "Unknown Message")
-        self.press("decline", import_id, self.interaction(ADMIN, admin=True))
-        self.dm.send.assert_awaited_once()
-
-    def test_closed_dms_change_nothing(self):
-        import_id, asked = self.ask()
-        asked.is_expired.return_value = True
-        self.dm.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Cannot send")
-        i = self.interaction(ADMIN, admin=True)
-        self.press("decline", import_id, i)
-        self.assertIn("Declined by user 3", i.response.edit_message.call_args.kwargs["content"])
-        self.assertIn("Declined by user 3", self.reply()[0])  # /steam import still says so
-
-    def test_nobody_is_told_after_they_left_or_cancelled(self):
-        import_id, asked = self.ask()
-        self.db.forget_member(GUILD_A, ME)
-        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
-        self.dm.send.assert_not_awaited()
-        asked.edit_original_response.assert_not_awaited()
-        self.assertEqual(self.db.get_import(import_id)["status"], "cancelled")
+    def test_old_approval_buttons_do_nothing(self):
+        import_id = self.start(status="declined")
+        for action in ("approve", "decline", "cancel"):
+            i = self.interaction(ADMIN, admin=True)
+            self.assertEqual(self.press(action, import_id, i), 0)
+            self.assertIn("no longer works", i.response.send_message.call_args.args[0])
+        self.assertEqual(self.db.get_import(import_id)["status"], "declined")
 
     def test_undo_shows_in_the_reply_and_tells_them_when_someone_else_did_it(self):
-        import_id, asked = self.ask()
-        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
-        asked.edit_original_response.reset_mock()
+        import_id, added = self.add()
         self.press("undo", import_id, self.interaction(ADMIN, admin=True))
-        self.assertEqual(asked.edit_original_response.call_args.kwargs["content"], "Your last Steam import was undone.")
+        self.assertEqual(added.edit_original_response.call_args.kwargs["content"], "Your last Steam import was undone.")
         self.dm.send.assert_not_awaited()  # their reply could still show it
 
-        import_id, asked = self.second_import()
-        asked.is_expired.return_value = True
+        self.db.conn.execute("UPDATE steam_imports SET started_at = started_at - 200000")  # the day after
+        import_id, added = self.add()
+        added.is_expired.return_value = True
         self.press("undo", import_id, self.interaction(ADMIN, admin=True))
         self.assertIn("was undone by user 3", self.dm.send.call_args.args[0])
         self.assertIn("**Test \\*server\\***", self.dm.send.call_args.args[0])
 
     def test_undoing_your_own_never_sends_a_dm(self):
-        import_id, asked = self.ask()
-        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
-        asked.is_expired.return_value = True
-        self.dm.send.reset_mock()
+        import_id, added = self.add()
+        added.is_expired.return_value = True
         self.press("undo", import_id, self.interaction())
+        self.dm.send.assert_not_awaited()
+
+    def test_closed_dms_change_nothing(self):
+        import_id, added = self.add()
+        added.is_expired.return_value = True
+        self.dm.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Cannot send")
+        i = self.interaction(ADMIN, admin=True)
+        self.press("undo", import_id, i)
+        self.assertIn("Removed", i.response.edit_message.call_args.kwargs["content"])
+        self.assertIn("undone", self.reply()[0])  # /steam import still says so
+
+    def test_nobody_is_told_after_they_left(self):
+        import_id, added = self.add()
+        added.is_expired.return_value = True
+        self.db.forget_member(GUILD_A, ME)
+        self.press("undo", import_id, self.interaction(ADMIN, admin=True))
         self.dm.send.assert_not_awaited()
 
     def test_the_progress_reply_says_when_its_undone(self):
@@ -644,60 +508,28 @@ class PressingButtons(ImportCase):
         asyncio.run(B.import_progress(i)(import_id))
         self.assertEqual(i.edit_original_response.call_args.kwargs["content"], "Your last Steam import was undone.")
 
-    def second_import(self):
-        """Another approved request from the same person, the day after."""
-        self.db.conn.execute("UPDATE steam_imports SET started_at = started_at - 200000")
-        import_id, asked = self.ask()
-        self.press("approve", import_id, self.interaction(ADMIN, admin=True))
-        asked.edit_original_response.reset_mock()
-        self.dm.send.reset_mock()
-        return import_id, asked
-
-    def test_approve_and_decline_buttons(self):
-        import_id = self.start(status="waiting")
-        i = self.interaction(OTHER)
-        self.assertEqual(self.press("approve", import_id, i), 0)
-        i.response.send_message.assert_awaited_once_with(B.ONLY_ADMINS_DECIDE, ephemeral=True)
-        i.response.edit_message.assert_not_awaited()  # the request stays as it was, for the admins
-        i = self.interaction(ADMIN, admin=True)
-        self.assertEqual(self.press("approve", import_id, i), 1)
-        self.assertIn("Approved by user 3", i.response.edit_message.call_args.kwargs["content"])
-        self.assertIsNone(i.response.edit_message.call_args.kwargs["view"])
-
-    def test_answered_from_the_private_reply_updates_the_request(self):
-        import_id = self.start(status="waiting")
-        self.db.set_import_message(import_id, 60, 70)
-        message = MagicMock(edit=AsyncMock())
-        channel = MagicMock(get_partial_message=MagicMock(return_value=message))
-        with patch.object(B.bot, "get_channel", return_value=channel):
-            self.press("decline", import_id, self.interaction(ADMIN, admin=True, message_id=51))
-        channel.get_partial_message.assert_called_once_with(70)
-        self.assertIn("Declined by user 3", message.edit.call_args.kwargs["content"])
-
-    def test_only_the_person_can_cancel_continue_or_drop(self):
-        import_id = self.start(status="waiting")
-        for action in ("cancel", "continue", "drop"):
+    def test_only_the_person_can_continue_or_drop(self):
+        import_id = self.start(appids=(1, 2))
+        self.db.stop_unfinished_imports()
+        for action in ("continue", "drop"):
             for i in (self.interaction(OTHER), self.interaction(ADMIN, admin=True)):
                 self.assertEqual(self.press(action, import_id, i), 0)
                 i.response.send_message.assert_awaited_once_with(B.NOT_YOUR_IMPORT, ephemeral=True)
-        self.assertEqual(self.press("continue", import_id, self.interaction()), 0)  # not approved yet
-        self.assertEqual(self.db.get_import(import_id)["status"], "waiting")
-        self.press("cancel", import_id, self.interaction())
-        self.assertEqual(self.db.get_import(import_id)["status"], "cancelled")
+        self.assertEqual(self.db.get_import(import_id)["status"], "stopped")
 
-    def test_continue_waits_for_the_servers_open_one(self):
+    def test_continue_waits_for_the_servers_running_one(self):
         import_id = self.start(appids=(1, 2))
         self.db.stop_unfinished_imports()
-        other = self.start(OTHER, status="waiting")
+        other = self.start(OTHER)
         self.assertEqual(self.press("continue", import_id, self.interaction()), 0)
         self.assertEqual(self.db.get_import(import_id)["status"], "stopped")
-        self.db.set_import(other, "declined", only_from=("waiting",))
+        self.db.set_import(other, "done", only_from=("running",))
         self.assertEqual(self.press("continue", import_id, self.interaction()), 1)
         self.assertEqual(self.db.get_import(import_id)["status"], "running")
 
     def test_every_button_is_found_again_after_a_restart(self):
         template = B.ImportButton.__discord_ui_compiled_template__
-        for action in B.ImportButton.LABELS:
+        for action in [*B.ImportButton.LABELS, "approve", "decline", "cancel"]:
             self.assertIsNotNone(template.fullmatch(f"steam-import:{action}:12"), action)
 
 
@@ -769,16 +601,60 @@ class ImportedGamesStayInTheBackground(ImportCase):
         soon = int(time.time()) + 10 ** 7
         self.run_import({n: meta(f"Game {n}", release_ts=soon, discount_pct=90, price_text="1 €") for n in range(1, 13)})
 
-    def test_no_explorer_or_early_bird(self):
-        mine = achievements.values(self.db.conn, 99, GUILD_A).get(ME, {})
-        self.assertNotIn("explorer", mine)
-        self.assertNotIn("early_bird", mine)
+    def test_no_achievements_at_all(self):
+        # Everything that could earn one, all on imported games: a want, ratings, a refund, hours, ownership, play
+        games = [self.db.get_by_key(GUILD_A, f"steam:{n}") for n in range(1, 13)]
+        for uid in (ME, OTHER):
+            self.db.set_owned(uid, set(range(1, 13)))
+            self.db.set_playtime(uid, {n: (6000, 1) for n in range(1, 13)})
+        for e in games:
+            self.db.update(e["id"], price_cents=99_999)
+            for uid in (ME, OTHER):
+                self.db.add_interest(e["id"], uid)
+                self.db.set_rating(e["id"], uid, None, 1)
+                self.db.set_refund(e["id"], uid, None, True, 1)
+                self.db.saw_game(e["id"], uid, 1)
+                self.db.add_tracked_playtime(e["id"], uid, 6000, 1)
+        self.assertEqual(achievements.values(self.db.conn, 99, GUILD_A), {})
+        self.assertEqual(achievements.refund_counts(self.db.conn, GUILD_A), [])
+
+    def test_a_posted_game_still_counts(self):
+        posted = add_steam(self.db, GUILD_A, 500, added_by=ME, release_ts=int(time.time()) + 10 ** 7)
+        self.db.add_interest(posted["id"], OTHER)
+        mine = achievements.values(self.db.conn, 99, GUILD_A)[ME]
+        self.assertEqual((mine["explorer"], mine["early_bird"], mine["trendsetter"]), (1, 1, 1))
 
     def test_only_a_deal_once_someone_wants_it(self):
         self.assertEqual(B.bot.deals(GUILD_A), ([], []))
         game = self.db.get_by_key(GUILD_A, "steam:1")
         self.db.add_interest(game["id"], OTHER)
         self.assertEqual([e["id"] for e in B.bot.deals(GUILD_A)[1]], [game["id"]])
+
+    def test_playing_one_is_playing_not_wanting(self):
+        imported, posted = self.db.get_by_key(GUILD_A, "steam:1"), add_steam(self.db, GUILD_A, 500, "Posted")
+        member = SimpleNamespace(id=OTHER, display_name="user 2")
+        for e in (imported, posted):
+            B.bot.mark_entry_playing(member, e["id"], e["title"], 1)
+        self.assertEqual(self.db.players(imported["id"]), [(OTHER, "user 2")])
+        self.assertEqual(self.db.interested(imported["id"]), [])
+        self.assertEqual(self.db.interested(posted["id"]), [(OTHER, "user 2")])  # as before
+
+    def test_random_skips_them_until_someone_wants_one(self):
+        add_steam(self.db, GUILD_A, 500, "Posted")
+        shown = []
+
+        class Picked:
+            def __init__(self, owner, rows):
+                shown.append(sorted(r["title"] for r in rows))
+
+            async def send(self, interaction):
+                pass
+        interaction = SimpleNamespace(guild_id=GUILD_A, user=SimpleNamespace(id=ME))
+        with patch.object(B, "RandomView", Picked):
+            asyncio.run(B.random_game.callback(interaction))
+            self.db.add_interest(self.db.get_by_key(GUILD_A, "steam:3")["id"], OTHER)
+            asyncio.run(B.random_game.callback(interaction))
+        self.assertEqual(shown, [["Posted"], ["Game 3", "Posted"]])
 
     def test_not_in_the_played_rule_post(self):
         self.db.update(self.db.get_by_key(GUILD_A, "steam:1")["id"], status="played")
