@@ -135,7 +135,7 @@ TILES = (("catalog", "Shared catalog", "Every link in one place"),
          ("ping", "Ping to play", "Call the squad in a click"),
          ("gotg", "Daily #GOTG", "Games to play tonight"),
          ("deals", "Deals & free games", "Posted automatically"),
-         ("import", "Steam import", "Add your whole library"))
+         ("import", "Steam import", "Add your own library"))
 
 FACES = {"N": "#5865f2", "P": "#b05fc4", "J": "#d9622b", "B": "#2b7a78", "M": "#a8762a"}
 
@@ -209,6 +209,7 @@ CSS = """
 .gotg .gotg-h,.gotg .gotg-hero-h{padding:0;border:0;color:#fff;font-family:"GOTG Lilita",system-ui,sans-serif;font-weight:400;letter-spacing:.01em}
 .gotg .gotg-h{font-size:20px;line-height:1.2}
 .gotg .gotg-sub{margin:6px 0 0;color:#b5bac1;font-size:14px;line-height:1.5}
+.gotg .gotg-sub b{white-space:nowrap}
 .gotg .gotg-i{width:1.15em;height:1.15em;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;color:#8d96ff}
 .gotg .gotg-hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);align-items:center;gap:20px;padding:24px 28px;background:#17181c radial-gradient(ellipse at 78% 50%,rgba(88,101,242,.38),transparent 62%)}
 .gotg .gotg-hero-h{font-size:40px;line-height:1.1}
@@ -306,8 +307,8 @@ def page() -> str:
         '<p class="gotg-sub">Your friends post game links in Discord. Get on the Game turns them into one catalog your '
         f'whole server can browse, vote on and play from.</p></div>{hero_art()}</section>\n'
         '<section class="gotg-panel"><h3 class="gotg-h">From a link to game night</h3>'
-        '<p class="gotg-sub">Post a Steam or Battle.net link. The bot fills in the price, reviews and tags. Or add your '
-        'whole Steam library with <b>/steam import</b>, once an admin approves.</p>'
+        '<p class="gotg-sub">Post a Steam or Battle.net link. The bot fills in the price, reviews and tags. Or add the '
+        'games from your own Steam library with <b>/steam import</b>.</p>'
         f'<div class="gotg-tiles">{tiles}</div></section>\n'
         '<div class="gotg-duo">'
         + panel(catalog_preview(), "Your server's catalog", "Search, vote and rate with <b>/catalog</b>, right inside "
