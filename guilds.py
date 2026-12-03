@@ -25,11 +25,9 @@ POSTS = {
     "played_rule": "Played rule posts",
     "gotg": "#GOTG (daily games to play)",
     "updates": "Bot updates (new features and fixes)",
-    "steam_requests": "Steam import requests (for admins)",
 }
-# Posts no server gets until its admins pick a channel for them (Steam import requests are then posted where the
-# command was used)
-OPT_IN = {"updates", "steam_requests"}
+# Posts no server gets until its admins pick a channel for them
+OPT_IN = {"updates"}
 # Without a setting of its own, a kind of post goes where another one goes (free games: the first watched channel)
 FALLBACK = {"deals": "free_games", "played_rule": "achievements"}
 

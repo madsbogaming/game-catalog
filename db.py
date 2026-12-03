@@ -146,18 +146,18 @@ CREATE TABLE IF NOT EXISTS gotg_in (
     slot      TEXT,                           -- when they'd play: '18', '20', 'late', 'any', or NULL (didn't say)
     PRIMARY KEY (day, entry_id, user_id)
 );
--- Each /steam import: who wants to add (or added) games from their own Steam library to which server's catalog, which
--- admin decided, and how it went. The games carry its id (entries.import_id), so it can be undone. "appids" are the
--- games still to look up: an approval covers only those. They're kept only while the import can go on, and which
--- Steam account it was isn't kept at all.
+-- Each /steam import: who added games from their own Steam library to which server's catalog, and how it went. The
+-- games carry its id (entries.import_id), so it can be undone. "appids" are the games still to look up, kept only
+-- while the import can go on; which Steam account it was isn't kept at all. Imports used to need an admin's approval
+-- (2-3 December 2026): those requests stay as 'declined', 'cancelled' or 'expired', with who decided.
 CREATE TABLE IF NOT EXISTS steam_imports (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id        INTEGER NOT NULL,
     user_id         INTEGER,                   -- NULL once they left the server
     user_name       TEXT,
-    started_at      INTEGER NOT NULL,          -- when it was asked for (or started, by an admin)
-    status          TEXT    NOT NULL,          -- 'waiting' (for an admin) | 'running' | 'done' | 'stopped' | 'undone'
-                                               -- | 'declined' | 'cancelled' | 'expired'
+    started_at      INTEGER NOT NULL,          -- when it started (or, back then, was asked for)
+    status          TEXT    NOT NULL,          -- 'running' | 'done' | 'stopped' | 'undone' (and from the time of
+                                               -- approvals: 'declined' | 'cancelled' | 'expired')
     appids          TEXT,                      -- JSON list, or NULL when there's nothing left to do
     likely          INTEGER NOT NULL,          -- how many games the preview said would be added
     total           INTEGER NOT NULL,          -- games to look up
@@ -166,9 +166,9 @@ CREATE TABLE IF NOT EXISTS steam_imports (
     known           INTEGER NOT NULL DEFAULT 0,  -- already in the catalog
     rejected        INTEGER NOT NULL DEFAULT 0,  -- don't fit the rules
     failed          INTEGER NOT NULL DEFAULT 0,  -- Steam didn't answer
-    decided_by      INTEGER,                   -- the admin who approved or declined the request
+    decided_by      INTEGER,                   -- back then: the admin who approved or declined the request
     decided_by_name TEXT,
-    channel_id      INTEGER,                   -- where the request was posted
+    channel_id      INTEGER,                   -- back then: where the request was posted
     message_id      INTEGER
 );
 -- Small bits of bot state, e.g. when it was last online (to catch up on what it missed)
@@ -805,7 +805,7 @@ class Database:
     # -- /steam import -----------------------------------------------------
 
     def create_import(self, guild_id: int, user_id: int, user_name: str, status: str, plan: dict, when: int) -> int:
-        """`status`: 'waiting' for an admin, or 'running' straight away. `plan`: see GameBot.plan_import."""
+        """`status`: 'running'. `plan`: see GameBot.plan_import."""
         self._write_quietly(
             "INSERT INTO steam_imports (guild_id, user_id, user_name, started_at, status, appids, likely, total, known) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -827,8 +827,13 @@ class Database:
         return [self._import(r) for r in rows]
 
     def open_import(self, guild_id: int) -> dict | None:
-        """The one that's waiting for an admin or running: each server has one at a time."""
-        return next((i for i in self.imports(guild_id) if i["status"] in ("waiting", "running")), None)
+        """The one that's running: each server has one at a time."""
+        return next((i for i in self.imports(guild_id) if i["status"] == "running"), None)
+
+    def last_import(self, guild_id: int, user_id: int) -> dict | None:
+        """This person's latest import in the server that ran (not an old request an admin didn't approve)."""
+        return next((i for i in self.imports(guild_id, user_id)
+                     if i["status"] in ("running", "stopped", "done", "undone")), None)
 
     def set_import(self, import_id: int, status: str, *, only_from: tuple[str, ...]) -> bool:
         """Change an import's status, but only from one of `only_from`, so it's never decided or started twice.
@@ -838,17 +843,9 @@ class Database:
         self._write_quietly(
             f"UPDATE steam_imports SET status = ?, appids = CASE WHEN ? THEN appids END "
             f"WHERE id = ? AND status IN ({marks})",
-            (status, status in ("waiting", "running", "stopped", "done"), import_id, *only_from))
+            (status, status in ("running", "stopped", "done"), import_id, *only_from))
         changed = self.conn.total_changes > before
         self._write_quietly("UPDATE steam_imports SET appids = NULL WHERE id = ? AND appids = '[]'", (import_id,))
-        return changed
-
-    def decide_import(self, import_id: int, approve: bool, admin_id: int, admin_name: str) -> bool:
-        """An admin's answer to a waiting request. -> False when it isn't waiting any more."""
-        changed = self.set_import(import_id, "running" if approve else "declined", only_from=("waiting",))
-        if changed:
-            self._write_quietly("UPDATE steam_imports SET decided_by = ?, decided_by_name = ? WHERE id = ?",
-                                (admin_id, admin_name, import_id))
         return changed
 
     def resume_import(self, import_id: int) -> bool:
@@ -874,23 +871,12 @@ class Database:
         self._write_quietly("UPDATE steam_imports SET appids = NULL WHERE id = ? AND status IN ('stopped', 'done')",
                             (import_id,))
 
-    def delete_request(self, import_id: int):
-        """A request that couldn't be posted: as if it was never made."""
-        self._write_quietly("DELETE FROM steam_imports WHERE id = ? AND status = 'waiting'", (import_id,))
-
-    def set_import_message(self, import_id: int, channel_id: int, message_id: int):
-        self._write_quietly("UPDATE steam_imports SET channel_id = ?, message_id = ? WHERE id = ?",
-                            (channel_id, message_id, import_id))
-
-    def expire_requests(self, before: int):
-        """Requests no admin answered since `before`."""
-        self._write_quietly("UPDATE steam_imports SET status = 'expired', appids = NULL "
-                            "WHERE status = 'waiting' AND started_at < ?", (before,))
-
     def stop_unfinished_imports(self) -> int:
         """At start: imports the bot was still running when it went off. -> how many."""
         n = self.conn.execute("SELECT COUNT(*) FROM steam_imports WHERE status = 'running'").fetchone()[0]
         self._write_quietly("UPDATE steam_imports SET status = 'stopped' WHERE status = 'running'")
+        # Requests left waiting from when imports needed an admin's approval
+        self._write_quietly("UPDATE steam_imports SET status = 'cancelled', appids = NULL WHERE status = 'waiting'")
         return n
 
     def undo_import(self, import_id: int, keep_appids=()) -> tuple[int, int]:
@@ -988,8 +974,7 @@ class Database:
                                          "WHERE guild_id = ? AND added_by = ?", (guild_id, user_id)).rowcount
             # The import itself stays without their name and game list, so the server's admins can still undo it
             changed += self.conn.execute(
-                "UPDATE steam_imports SET user_id = NULL, user_name = NULL, appids = NULL, "
-                "status = CASE status WHEN 'waiting' THEN 'cancelled' ELSE status END "
+                "UPDATE steam_imports SET user_id = NULL, user_name = NULL, appids = NULL "
                 "WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).rowcount
             changed += self.conn.execute("UPDATE steam_imports SET decided_by = NULL, decided_by_name = NULL "
                                          "WHERE guild_id = ? AND decided_by = ?", (guild_id, user_id)).rowcount
