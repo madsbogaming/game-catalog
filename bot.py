@@ -52,6 +52,12 @@ STEAM_API_KEY = os.getenv("STEAM_API_KEY", "").strip()
 # pings it every UPTIME_PING_MINUTES while it's connected to Discord, and the monitor emails us when the pings stop.
 HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL", "").strip()
 UPTIME_PING_MINUTES = 5
+# The bot's top.gg token (its top.gg dashboard). Optional: when set, the bot tells top.gg how many servers it's in, so
+# its listing shows the number. Only that number is sent.
+TOPGG_TOKEN = os.getenv("TOPGG_TOKEN", "").strip()
+TOPGG_METRICS_URL = "https://top.gg/api/v1/projects/@me/metrics"
+TOPGG_RESEND_HOURS = 6  # the count is sent again this often even when it hasn't changed
+TOPGG_RETRY_MINUTES = 10  # after a failed send, wait this long before the next try
 # Whether the bot asks Discord for presences (who's playing what, who's online). Discord reviews this privileged intent
 # once a bot grows; set PRESENCE_INTENT=false to run without it.
 PRESENCE_INTENT = os.getenv("PRESENCE_INTENT", "true").lower() in ("1", "true", "yes")
@@ -483,6 +489,9 @@ class GameBot(commands.Bot):
         self._catching_up = False
         self._connected = False  # to Discord right now (the heartbeat only counts that time as "online")
         self._last_uptime_ping = 0.0
+        self._topgg_sent: tuple[int | None, float] = (None, 0.0)  # (server count, when) top.gg last accepted
+        self._topgg_tried = 0.0  # when the last send to top.gg failed
+        self._topgg_off = False  # top.gg turned the token down: no more tries until the bot restarts
         self.web: aiohttp.ClientSession | None = None
         self.site = CatalogSite(self, WEB_PORT, GUILD_ID, os.getenv("DISCORD_CLIENT_SECRET", "").strip())
         self.site.played_deadline = PLAYED_RULE_DEADLINE
@@ -1364,6 +1373,7 @@ class GameBot(commands.Bot):
         if self._connected:
             self.db.set_meta("last_seen", int(time.time()))
             await self.ping_uptime()
+            await self.post_server_count()
 
     async def ping_uptime(self):
         """Tell the uptime monitor (HEALTHCHECK_URL, e.g. Healthchecks.io) that the bot is up and connected. When the
@@ -1376,6 +1386,42 @@ class GameBot(commands.Bot):
                 pass
         except Exception as exc:  # the monitor being down is no reason to stop the bot
             log.warning("Couldn't ping the uptime monitor: %s", exc)
+
+    async def post_server_count(self, now: float | None = None):
+        """Tell top.gg how many servers the bot is in (TOPGG_TOKEN), so its listing shows it. Called every minute by the
+        heartbeat: it sends when the number changed (the bot was added or removed) and every TOPGG_RESEND_HOURS
+        otherwise. A failed send is tried again after TOPGG_RETRY_MINUTES, and a turned-down token stops it. Never
+        fatal, and the token is never logged."""
+        if not TOPGG_TOKEN or self._topgg_off:
+            return
+        now = time.time() if now is None else now
+        count = len(self.guilds)
+        sent_count, sent_at = self._topgg_sent
+        if count == sent_count and now - sent_at < TOPGG_RESEND_HOURS * 3600:
+            return
+        if now - self._topgg_tried < TOPGG_RETRY_MINUTES * 60:
+            return
+        try:
+            async with self.web.patch(TOPGG_METRICS_URL, json={"server_count": count},
+                                      headers={"Authorization": f"Bearer {TOPGG_TOKEN}"},
+                                      timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                status = resp.status
+        except Exception as exc:  # top.gg being down is no reason to stop the bot
+            self._topgg_tried = now
+            log.warning("Couldn't send the server count to top.gg: %s", type(exc).__name__)
+            return
+        if status < 300:
+            if count != sent_count:
+                log.info("Told top.gg the bot is in %d server(s)", count)
+            self._topgg_sent, self._topgg_tried = (count, now), 0.0
+        elif status in (400, 401, 403):
+            self._topgg_off = True
+            log.error("top.gg turned down TOPGG_TOKEN (HTTP %d): the server count isn't sent until it's fixed and the "
+                      "bot restarts", status)
+        else:
+            self._topgg_tried = now
+            log.warning("top.gg didn't take the server count (HTTP %d); trying again in %d minutes", status,
+                        TOPGG_RETRY_MINUTES)
 
     async def catch_up(self):
         """Handle what was posted and reacted to in the watched channels while the bot was offline:
