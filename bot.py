@@ -39,7 +39,7 @@ STEAM_COUNTRY = parse_country(os.getenv("STEAM_COUNTRY")) or "us"
 TIMEZONE = parse_timezone(os.getenv("TIMEZONE")) or "UTC"
 DB_PATH = os.getenv("DB_PATH", "catalog.db")
 INTEREST_EMOJI = os.getenv("INTEREST_EMOJI", "🎮")
-# Discord user IDs allowed to use every command in the home server (others only get /catalog, /random and /link).
+# Discord user IDs allowed to use every command in the home server (others get /catalog, /random, /link and /steam).
 # They also get the bot's DMs about its public address.
 ADMIN_IDS = set(parse_ids(os.getenv("ADMIN_IDS") or os.getenv("REMOVE_ALLOWED_IDS")))
 WEB_PORT = int(os.getenv("WEB_PORT") or 8765)
@@ -52,6 +52,12 @@ STEAM_API_KEY = os.getenv("STEAM_API_KEY", "").strip()
 # pings it every UPTIME_PING_MINUTES while it's connected to Discord, and the monitor emails us when the pings stop.
 HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL", "").strip()
 UPTIME_PING_MINUTES = 5
+# The bot's top.gg token (its top.gg dashboard). Optional: when set, the bot tells top.gg how many servers it's in, so
+# its listing shows the number. Only that number is sent.
+TOPGG_TOKEN = os.getenv("TOPGG_TOKEN", "").strip()
+TOPGG_METRICS_URL = "https://top.gg/api/v1/projects/@me/metrics"
+TOPGG_RESEND_HOURS = 6  # the count is sent again this often even when it hasn't changed
+TOPGG_RETRY_MINUTES = 10  # after a failed send, wait this long before the next try
 # Whether the bot asks Discord for presences (who's playing what, who's online). Discord reviews this privileged intent
 # once a bot grows; set PRESENCE_INTENT=false to run without it.
 PRESENCE_INTENT = os.getenv("PRESENCE_INTENT", "true").lower() in ("1", "true", "yes")
@@ -397,6 +403,15 @@ def is_call_of_duty(meta: dict) -> bool:
     return sources.normalize_title(meta.get("title")).startswith("call of duty")
 
 
+# /steam import: how long to wait between games (each takes two requests, and Steam allows about 200 lookups per
+# 5 minutes for the whole bot), and before trying a game again when Steam doesn't answer
+IMPORT_PAUSE = 2
+IMPORT_RETRY_PAUSE = 60
+IMPORT_MAX_MISSES = 3  # this many games in a row without an answer: stop, the person can go on later
+IMPORT_SHOW_EVERY = 25  # open catalog pages reload after this many imported games (and at the end), not after each one
+IMPORT_EVERY = 24 * 3600  # each person can ask for one import a day per server (going on with one doesn't count)
+
+
 class TurnedAway(Exception):
     """A Steam game the catalog doesn't take. str(exc) is the reply that says why."""
 
@@ -467,9 +482,16 @@ class GameBot(commands.Bot):
         self.db = Database(DB_PATH)
         self.settings = Settings(self.db, DEFAULTS, self.channel_guild)  # each server's channels and admins
         self._titles: dict[int, tuple[float, dict[str, int]]] = {}  # guild -> (built at, normalized title -> entry id)
+        self._imports: dict[int, asyncio.Task] = {}  # running /steam imports, by import id
+        # The person's latest private reply about each import (Add or Continue), so news about it can go there (only
+        # while the bot runs)
+        self._replies: dict[int, discord.Interaction] = {}
         self._catching_up = False
         self._connected = False  # to Discord right now (the heartbeat only counts that time as "online")
         self._last_uptime_ping = 0.0
+        self._topgg_sent: tuple[int | None, float] = (None, 0.0)  # (server count, when) top.gg last accepted
+        self._topgg_tried = 0.0  # when the last send to top.gg failed
+        self._topgg_off = False  # top.gg turned the token down: no more tries until the bot restarts
         self.web: aiohttp.ClientSession | None = None
         self.site = CatalogSite(self, WEB_PORT, GUILD_ID, os.getenv("DISCORD_CLIENT_SECRET", "").strip())
         self.site.played_deadline = PLAYED_RULE_DEADLINE
@@ -488,6 +510,10 @@ class GameBot(commands.Bot):
         self.add_dynamic_items(GotgFormButton)  # "I'm in…" on the #GOTG posts
         self.add_dynamic_items(GotgInButton)  # the per-game "I'm in" on posts from before the form
         self.add_dynamic_items(SetupButton)  # "Set up" on the welcome message
+        self.add_dynamic_items(ImportButton)  # Continue, Drop the rest, Undo for /steam import
+        stopped = self.db.stop_unfinished_imports()
+        if stopped:
+            log.info("%d /steam import(s) stopped when the bot went off; they can be continued", stopped)
         await self.site.start()
         # These run for every server; a server whose channel for them is turned off is skipped
         self.post_free_games.start()
@@ -647,10 +673,17 @@ class GameBot(commands.Bot):
         if not meta:
             log.info("Turned away unknown Steam app %s", appid)
             raise not_on_steam(appid)
+        self.check_rules(guild_id, appid, meta)
+        existing = self.db.get_by_key(guild_id, f"steam:{appid}")  # added during the lookup, e.g. by a /steam import
+        if existing:
+            return existing, False
+        return self.add_steam(guild_id, appid, meta, origin), True
+
+    def check_rules(self, guild_id: int, appid: int, meta: dict):
+        """Raise TurnedAway for games the server's catalog doesn't take."""
         if appid not in self.allowed_apps(guild_id):  # games the server's admin let through with /allow skip the rules
             check_real_game(appid, meta)
             check_playable_online(appid, meta)
-        return self.add_steam(guild_id, appid, meta, origin), True
 
     def allowed_apps(self, guild_id: int) -> set[int]:
         return set(json.loads(self.db.get_guild_meta(guild_id, "allowed_apps") or "[]"))
@@ -659,7 +692,7 @@ class GameBot(commands.Bot):
         self.db.set_guild_meta(guild_id, "allowed_apps", json.dumps(sorted(self.allowed_apps(guild_id) | {appid})))
 
     def add_steam(self, guild_id: int, appid: int, meta: dict, origin: dict) -> dict:
-        entry = self.db.insert(guild_id, key=f"steam:{appid}", kind="steam",
+        entry = self.db.insert(guild_id, key=f"steam:{appid}", kind="steam", quietly="import_id" in origin,
                                url=f"https://store.steampowered.com/app/{appid}/", **origin, **stored_fields(meta))
         log.info("Archived Steam app %s (%s)", appid, entry["title"])
         # The new game counts for "playing" straight away, also for anyone already in it right now
@@ -669,6 +702,111 @@ class GameBot(commands.Bot):
             if not member.bot:
                 self.mark_playing(member, self.games_playing(member))
         return entry
+
+    # -- /steam import --
+
+    async def plan_import(self, guild_id: int, steam_id: str) -> dict | None:
+        """What an import of this library would do: "library" (how many games), "known" (already in the catalog),
+        "appids" (to look up) and "likely" (of those, how many look like they fit). None when the library is private.
+        Raises SteamDown."""
+        library = await sources.fetch_library(self.web, STEAM_API_KEY, steam_id)
+        if library is None:
+            return None
+        new = sorted(a for a in library if not self.db.get_by_key(guild_id, f"steam:{a}"))
+        items = await sources.fetch_store_items(self.web, new, self.settings.country(guild_id))
+        always = self.allowed_apps(guild_id) | sources.DELISTED_ALLOWED_APPIDS
+        return {"library": len(library), "known": len(library) - len(new),
+                "appids": [a for a in new if a in always or sources.may_fit(items.get(a))],
+                "likely": sum(a in always or sources.likely_fits(items.get(a)) for a in new)}
+
+    def run_in_background(self, import_id: int, progress=None):
+        """Add an import's games (it must be 'running' already). `progress` is called now and then, and at the end."""
+        imp = self.db.get_import(import_id)
+        log.info("/steam import %d in %s: %d games to look up", import_id, imp["guild_id"], len(imp["appids"]))
+        task = asyncio.create_task(self.run_import(import_id, progress))
+        self._imports[import_id] = task  # kept, or Python may throw the running task away
+        # Only its own: after a stop, "Continue" may already have started the next one
+        task.add_done_callback(lambda t: self._imports.get(import_id) is t and self._imports.pop(import_id))
+
+    def active_import(self, import_id: int) -> dict | None:
+        """The import while it should go on: not undone, its person still in the server, and so is the bot."""
+        imp = self.db.get_import(import_id)
+        going = imp and imp["status"] == "running" and imp["user_id"] and self.get_guild(imp["guild_id"])
+        return imp if going else None
+
+    async def run_import(self, import_id: int, progress=None):
+        appids = self.db.get_import(import_id)["appids"]
+        status, misses, unshown = "stopped", 0, 0
+
+        async def report():
+            try:
+                if progress:
+                    await progress(import_id)
+            except Exception as exc:  # only the message: the import goes on
+                log.warning("Couldn't show how /steam import %d is going: %s", import_id, exc)
+
+        try:
+            for n, appid in enumerate(appids):
+                await asyncio.sleep(IMPORT_PAUSE)
+                result = await self.import_game(import_id, appid)
+                if result is None:
+                    break
+                self.db.import_checked(import_id, appid, result)
+                unshown += result == "added"
+                if unshown >= IMPORT_SHOW_EVERY:
+                    self.db.show_changes()
+                    unshown = 0
+                misses = misses + 1 if result == "failed" else 0
+                if misses >= IMPORT_MAX_MISSES:
+                    log.warning("/steam import %d stopped: Steam doesn't answer", import_id)
+                    break
+                if (n + 1) % 10 == 0 and n + 1 < len(appids):
+                    await report()
+            else:
+                status = "done"
+        except Exception:
+            log.exception("/steam import %d failed", import_id)
+        finally:
+            # Only while it's running: one that was undone in the meantime stays undone
+            self.db.set_import(import_id, status, only_from=("running",))
+            if unshown:
+                self.db.show_changes()
+            imp = self.db.get_import(import_id)
+            log.info("/steam import %d %s: %d of %d checked, %d added, %d rejected, %d failed", import_id,
+                     *(imp[k] for k in ("status", "checked", "total", "added", "rejected", "failed")))
+        await report()
+
+    async def import_game(self, import_id: int, appid: int) -> str | None:
+        """Look up one game and add it if it fits: "added", "known", "rejected" or "failed" (Steam didn't answer).
+        None when the import was stopped."""
+        key, meta = f"steam:{appid}", None
+        for attempt in range(2):
+            imp = self.active_import(import_id)
+            if not imp:
+                return None
+            if self.db.get_by_key(imp["guild_id"], key):
+                return "known"
+            if attempt:
+                await asyncio.sleep(IMPORT_RETRY_PAUSE)
+            meta = await sources.fetch_steam(self.web, appid, self.settings.country(imp["guild_id"]))
+            if meta and meta["tags"]:
+                break
+            meta = None  # no tags: its store page didn't load, and the rules need them
+        imp = self.active_import(import_id)  # a lot can change during the lookup; from here on nothing can
+        if not imp:
+            return None
+        if self.db.get_by_key(imp["guild_id"], key):
+            return "known"
+        if not meta:
+            return "failed"
+        try:
+            self.check_rules(imp["guild_id"], appid, meta)
+        except TurnedAway:
+            return "rejected"
+        self.add_steam(imp["guild_id"], appid, meta, {
+            "added_by": imp["user_id"], "added_by_name": imp["user_name"], "added_at": int(time.time()),
+            "import_id": import_id})
+        return "added"
 
     # -- prices --
 
@@ -815,7 +953,8 @@ class GameBot(commands.Bot):
         """Catalog games nobody has played yet at DEALS_MIN_DISCOUNT% off or more: (most wanted, the rest).
         The most wanted are sorted by how many want them, the rest by discount; DEALS_MAX at most in all."""
         rows = [e for e in self.db.query(guild_id, source="steam", status=("want", "demo"))
-                if (e["discount_pct"] or 0) >= DEALS_MIN_DISCOUNT and e["price_text"]]
+                if (e["discount_pct"] or 0) >= DEALS_MIN_DISCOUNT and e["price_text"]
+                and (e["interest"] or not e["import_id"])]  # someone already owns it: only a deal once it's wanted
         wanted = sorted((e for e in rows if e["interest"] >= DEALS_MIN_WANT),
                         key=lambda e: (-e["interest"], -e["discount_pct"]))[:6]  # each one shows its cover
         others = sorted((e for e in rows if e not in wanted), key=lambda e: (-e["discount_pct"], -e["interest"]))
@@ -954,7 +1093,8 @@ class GameBot(commands.Bot):
         """What the Played rule post shows: (Played games with enough players, all Played games), and the games
         that became Played by the rule (named in the post, so nobody wonders why they moved)."""
         before = self.db.played_before_rule()
-        promoted = [e["title"] for e in self.db.query(guild_id, status="played", sort="oldest") if e["id"] not in before]
+        promoted = [e["title"] for e in self.db.query(guild_id, status="played", sort="oldest")
+                    if e["id"] not in before and not e["import_id"]]
         return self.db.played_progress(guild_id), promoted
 
     @played_rule.before_loop
@@ -1233,6 +1373,7 @@ class GameBot(commands.Bot):
         if self._connected:
             self.db.set_meta("last_seen", int(time.time()))
             await self.ping_uptime()
+            await self.post_server_count()
 
     async def ping_uptime(self):
         """Tell the uptime monitor (HEALTHCHECK_URL, e.g. Healthchecks.io) that the bot is up and connected. When the
@@ -1245,6 +1386,42 @@ class GameBot(commands.Bot):
                 pass
         except Exception as exc:  # the monitor being down is no reason to stop the bot
             log.warning("Couldn't ping the uptime monitor: %s", exc)
+
+    async def post_server_count(self, now: float | None = None):
+        """Tell top.gg how many servers the bot is in (TOPGG_TOKEN), so its listing shows it. Called every minute by the
+        heartbeat: it sends when the number changed (the bot was added or removed) and every TOPGG_RESEND_HOURS
+        otherwise. A failed send is tried again after TOPGG_RETRY_MINUTES, and a turned-down token stops it. Never
+        fatal, and the token is never logged."""
+        if not TOPGG_TOKEN or self._topgg_off:
+            return
+        now = time.time() if now is None else now
+        count = len(self.guilds)
+        sent_count, sent_at = self._topgg_sent
+        if count == sent_count and now - sent_at < TOPGG_RESEND_HOURS * 3600:
+            return
+        if now - self._topgg_tried < TOPGG_RETRY_MINUTES * 60:
+            return
+        try:
+            async with self.web.patch(TOPGG_METRICS_URL, json={"server_count": count},
+                                      headers={"Authorization": f"Bearer {TOPGG_TOKEN}"},
+                                      timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                status = resp.status
+        except Exception as exc:  # top.gg being down is no reason to stop the bot
+            self._topgg_tried = now
+            log.warning("Couldn't send the server count to top.gg: %s", type(exc).__name__)
+            return
+        if status < 300:
+            if count != sent_count:
+                log.info("Told top.gg the bot is in %d server(s)", count)
+            self._topgg_sent, self._topgg_tried = (count, now), 0.0
+        elif status in (400, 401, 403):
+            self._topgg_off = True
+            log.error("top.gg turned down TOPGG_TOKEN (HTTP %d): the server count isn't sent until it's fixed and the "
+                      "bot restarts", status)
+        else:
+            self._topgg_tried = now
+            log.warning("top.gg didn't take the server count (HTTP %d); trying again in %d minutes", status,
+                        TOPGG_RETRY_MINUTES)
 
     async def catch_up(self):
         """Handle what was posted and reacted to in the watched channels while the bot was offline:
@@ -1374,7 +1551,10 @@ class GameBot(commands.Bot):
         self.db.saw_game(entry_id, member.id, now)  # their rating of it shows a "played" badge
         if member.id not in {uid for uid, _ in self.db.players(entry_id)}:
             self.db.set_playing(entry_id, member.id, member.display_name, True, now, by_bot=True)
-            self.db.add_interest(entry_id, member.id, member.display_name)
+            # Playing a game from someone's /steam import doesn't mean wanting to play it together: most of a library
+            # is played alone. Wanting it is up to them (the hours and the "played" still count)
+            if not self.db.get(entry_id)["import_id"]:
+                self.db.add_interest(entry_id, member.id, member.display_name)
             log.info("%s is playing %s (seen on %s), marked as playing", member.display_name, name, via)
         else:
             self.db.still_playing(entry_id, member.id, now)
@@ -1513,7 +1693,7 @@ def admin_only(func):
 @bot.tree.error
 async def on_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, NotAdmin):
-        text = "Only the bot's admin can use this command. Everyone can use /catalog, /random and /link."
+        text = "Only the bot's admin can use this command. Everyone can use /catalog, /random, /link and /steam."
     else:
         log.error("Command /%s failed", interaction.command and interaction.command.name, exc_info=error)
         text = "Something went wrong — try again."
@@ -1960,6 +2140,7 @@ async def random_game(interaction: discord.Interaction, genre: str | None = None
                       include_played: bool = False):
     rows = bot.db.query(interaction.guild_id, genre=genre, coop=coop_only, source="games",
                         status=None if include_played else ("want", "demo"))
+    rows = [r for r in rows if r["interest"] or not r["import_id"]]  # not a /steam import's games nobody wants
     if not rows:
         return await interaction.response.send_message("No games match that.", ephemeral=True)
     await RandomView(interaction.user.id, rows).send(interaction)
@@ -2188,6 +2369,341 @@ async def backfill_channel(channel: discord.TextChannel, limit: int | None = Non
     return len(messages), new, known
 
 
+# -- /steam: add the games in your own Steam library ---------------------------
+
+steam = app_commands.Group(name="steam", description="Add the games in your Steam library to the catalog",
+                           guild_only=True)
+bot.tree.add_command(steam)
+
+NOT_A_PROFILE = ("That doesn't look like a Steam profile. Use a steamcommunity.com/id/ or /profiles/ link, "
+                 "or a 17-digit SteamID.")
+NO_SUCH_PROFILE = "Couldn't find that Steam profile. Check the link, or leave `profile` empty to use your own."
+NOT_YOUR_PROFILE = ("You can only add your own Steam library, and that isn't the Steam account your Discord sign-in "
+                    "shows. Leave `profile` empty to use yours. Changed accounts? Connect the new one in Discord "
+                    "(User Settings → Connections), then sign in to `/catalog` again.")
+NOT_LINKED = ("You can only add your own Steam library, so I need to know which account is yours. Connect Steam in "
+              "Discord (User Settings → Connections), sign in to `/catalog`, then run `/steam import` again.")
+PRIVATE_LIBRARY = ("Steam isn't sharing this library. In Steam's privacy settings, set **Game details** to Public, "
+                   "then try again.")
+NO_STEAM_KEY = "Steam import isn't set up on this bot yet. The bot's owner needs to add a Steam API key."
+STEAM_IS_DOWN = "Steam isn't answering right now. Nothing was added. Try again later."
+
+
+def games_text(n: int) -> str:
+    return f"{n} game" if n == 1 else f"{n} games"
+
+
+async def own_steam_id(user_id: int, profile: str | None) -> tuple[str | None, str | None]:
+    """-> (the person's verified SteamID64, None), or (None, why not). A typed profile proves nothing by itself: it
+    only counts when it's the account their Discord sign-in shows (web.link_steam), and it's never stored.
+    Raises SteamDown."""
+    parsed = sources.parse_steam_profile(profile) if profile else None
+    if profile and not parsed:
+        return None, NOT_A_PROFILE
+    if not STEAM_API_KEY:
+        return None, NO_STEAM_KEY
+    mine = bot.db.steam_accounts().get(user_id)
+    if not mine:
+        return None, NOT_LINKED
+    if parsed:
+        kind, value = parsed
+        typed = value if kind == "id" else await sources.resolve_profile_name(bot.web, STEAM_API_KEY, value)
+        if not typed:
+            return None, NO_SUCH_PROFILE
+        if typed != mine:
+            return None, NOT_YOUR_PROFILE
+    return mine, None
+
+
+def can_go_on(imp: dict) -> bool:
+    """Some of its games are still to be looked up."""
+    return imp["status"] in ("stopped", "done") and bool(imp["appids"])
+
+
+def import_buttons(*buttons: tuple[str, int]) -> ui.View | None:
+    if not buttons:
+        return None
+    view = ui.View(timeout=None)
+    for action, import_id in buttons:
+        view.add_item(ImportButton(action, import_id))
+    return view
+
+
+def import_state(guild_id: int, user_id: int) -> tuple[str, ui.View | None] | None:
+    """What /steam import shows instead of a new preview: the import running in the server, or how this person's last
+    one went. None when they can start a new one."""
+    imp = bot.db.open_import(guild_id)
+    if imp:
+        if imp["user_id"] == user_id:
+            return import_text(imp), None
+        return ("Someone else's Steam import is running here: "
+                f"{imp['checked']} of {imp['total']} checked. Try again when it's done."), None
+    last = bot.db.last_import(guild_id, user_id)
+    if not last:
+        return None
+    again = last["started_at"] + IMPORT_EVERY
+    if can_go_on(last):
+        # A list that never gets done mustn't block them for good: after a day they can drop it and start a new one
+        drop = [("drop", last["id"])] if time.time() >= again else []
+        undo = [("undo", last["id"])] if last["added"] else []
+        return import_text(last), import_buttons(("continue", last["id"]), *drop, *undo)
+    if time.time() < again:
+        return f"{import_text(last)}\n-# You can start another import <t:{again}:R>.", import_view(last)
+    return None
+
+
+def import_text(imp: dict) -> str:
+    """How a person's own import is going, or how it went."""
+    if imp["status"] == "running":
+        return (f"Adding games: {imp['checked']} of {imp['total']} checked, {imp['added']} added. "
+                "This can take several minutes, and you can close Discord.\n"
+                "-# Run `/steam import` again to see how far it is, or the result if this message stops updating.")
+    if imp["status"] == "undone":
+        return "Your last Steam import was undone."
+    lines = [f"**Added {games_text(imp['added'])} from your Steam library**"]
+    if imp["status"] == "stopped":
+        left = imp["total"] - imp["checked"]
+        lines.append(f"It stopped early, with {games_text(left)} left to check.")
+    bits = [imp["known"] and f"{imp['known']} already in the catalog",
+            imp["rejected"] and f"{imp['rejected']} didn't fit the rules"]
+    if any(bits):
+        lines.append(", ".join(filter(None, bits)) + ".")
+    if imp["failed"]:
+        lines.append(f"Steam didn't answer for {games_text(imp['failed'])}.")
+    if can_go_on(imp):
+        lines.append("Press Continue to go on.\n-# If you don't see the button, run `/steam import`.")
+    return "\n".join(lines)
+
+
+def import_view(imp: dict) -> ui.View | None:
+    """The buttons under an import's result."""
+    return import_buttons(*([("continue", imp["id"])] if can_go_on(imp) else []),
+                          *([("undo", imp["id"])] if imp["status"] in ("done", "stopped") and imp["added"] else []))
+
+
+def import_progress(interaction: discord.Interaction):
+    """Keeps the reply to `interaction` up to date while its import runs."""
+    async def progress(import_id: int):
+        imp = bot.db.get_import(import_id)
+        # After 15 minutes the reply can't be changed any more: /steam import shows how it's going
+        if not interaction.is_expired():
+            await interaction.edit_original_response(content=bot.command_refs(import_text(imp)), view=import_view(imp))
+    return progress
+
+
+NOT_YOUR_IMPORT = "Only the person whose import it is can do that."
+
+
+def live_reply(import_id: int) -> discord.Interaction | None:
+    """The person's latest private reply about this import, while Discord still lets it be changed."""
+    reply = bot._replies.get(import_id)
+    return reply if reply and not reply.is_expired() else None
+
+
+async def tell_undone(import_id: int, undoer_id: int, undoer_name: str):
+    """The person's private reply shows their import was undone, if it can still be changed. When someone else (an
+    admin) undid it and it can't, the bot DMs them. Nobody else sees either; with DMs closed, /steam import shows it."""
+    imp = bot.db.get_import(import_id)
+    reply = live_reply(import_id)
+    bot._replies.pop(import_id, None)  # nothing more can happen to it
+    if not imp or imp["status"] != "undone" or not imp["user_id"]:
+        return
+    if reply:
+        try:
+            return await reply.edit_original_response(content=bot.command_refs(import_text(imp)), view=None)
+        except discord.HTTPException:
+            pass  # dismissed or gone
+    if imp["user_id"] == undoer_id:
+        return
+    guild = bot.get_guild(imp["guild_id"])
+    where = discord.utils.escape_markdown(guild.name if guild else "the server")
+    try:
+        user = bot.get_user(imp["user_id"]) or await bot.fetch_user(imp["user_id"])
+        await user.send(f"Your Steam import in **{where}** was undone by {discord.utils.escape_markdown(undoer_name)}. "
+                        "The games it added were removed, except ones people have since wanted, rated, played, posted "
+                        "or changed.")
+    except discord.HTTPException as exc:
+        log.info("Couldn't DM %s about /steam import %d (%s): /steam import shows it", imp["user_id"], import_id, exc)
+
+
+def undo_import(guild_id: int, user_id: int, admin: bool, import_id: int) -> str:
+    """Undo an import of this server: your own, or any if you're an admin. -> the reply."""
+    imp = bot.db.get_import(import_id)
+    if not imp or imp["guild_id"] != guild_id or not (admin or imp["user_id"] == user_id):
+        return "You can only undo your own imports."
+    if imp["status"] == "undone":
+        return "That import was already undone."
+    if imp["status"] not in ("running", "stopped", "done"):
+        return "That import never started, so there's nothing to undo."
+    removed, kept = bot.db.undo_import(import_id, bot.allowed_apps(guild_id))
+    bot._titles.pop(guild_id, None)
+    log.info("%s undid /steam import %d in %s: %d removed, %d kept", user_id, import_id, guild_id, removed, kept)
+    return f"Removed {games_text(removed)}." + (
+        f" Kept {kept} that people have since wanted, rated, played, posted or changed." if kept else "")
+
+
+def is_server_admin(interaction: discord.Interaction) -> bool:
+    return bot.settings.is_admin(interaction.guild_id, interaction.user.id, interaction.permissions.manage_messages)
+
+
+class ImportButton(ui.DynamicItem[ui.Button], template=r"steam-import:(?P<action>[a-z]+):(?P<id>\d+)"):
+    """Every button about one import. Dynamic, so they still work after the bot restarts. Who may press what is
+    checked on every press."""
+
+    LABELS = {"continue": "Continue", "drop": "Drop the rest", "undo": "Undo this import"}
+
+    def __init__(self, action: str, import_id: int):
+        self.action, self.import_id = action, import_id
+        style = discord.ButtonStyle.primary if action == "continue" else discord.ButtonStyle.secondary
+        super().__init__(ui.Button(label=self.LABELS.get(action, action), style=style,
+                                   custom_id=f"steam-import:{action}:{import_id}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: ui.Button, match):
+        return cls(match["action"], int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        gid, user, admin = interaction.guild_id, interaction.user, is_server_admin(interaction)
+
+        async def show(text: str, view: ui.View | None = None):
+            await interaction.response.edit_message(content=bot.command_refs(text), view=view)
+
+        if self.action not in self.LABELS:  # Approve, Decline or Cancel request, from when imports needed an admin
+            return await interaction.response.send_message(
+                "This button no longer works: imports don't need an admin's approval any more.", ephemeral=True)
+        if self.action == "undo":
+            await show(undo_import(gid, user.id, admin, self.import_id))
+            return await tell_undone(self.import_id, user.id, user.display_name)
+        imp = bot.db.get_import(self.import_id)
+        if not imp or imp["guild_id"] != gid or imp["user_id"] != user.id:
+            return await interaction.response.send_message(NOT_YOUR_IMPORT, ephemeral=True)
+        if self.action == "drop":
+            bot.db.drop_import_list(imp["id"])
+            await show("Dropped the rest of the list. The games already added stay. "
+                       "Run `/steam import` to start a new import.")
+        elif self.action == "continue":
+            if bot.db.open_import(gid) or not bot.db.resume_import(imp["id"]):
+                text, view = import_state(gid, user.id) or ("There's nothing left to go on with. "
+                                                            "Run `/steam import` again.", None)
+                return await show(text, view)
+            bot.run_in_background(imp["id"], import_progress(interaction))
+            bot._replies[imp["id"]] = interaction
+            await show(import_text(bot.db.get_import(imp["id"])))
+
+
+def plan_text(plan: dict) -> str:
+    rest = plan["library"] - plan["known"] - len(plan["appids"])
+    return "\n".join([
+        "**Add games from your Steam library?**",
+        f"{games_text(plan['library'])} in your library",
+        f"About {plan['likely']} can be added ({len(plan['appids'])} to check)",
+        f"{plan['known']} already in the catalog",
+        f"{rest} don't look playable together online, or aren't on the store",
+        "-# Each game still gets the full catalog check, so the final number can differ. Anyone who can open "
+        "the catalog sees the games and that you added them. Adding a game doesn't mark it as wanted or owned."])
+
+
+class ImportPreview(ui.View):
+    """Nothing is added before "Add" is pressed. Only the person who ran the command sees it (it's ephemeral)."""
+
+    def __init__(self, plan: dict, steam_id: str):
+        super().__init__(timeout=600)
+        self.plan, self.steam_id = plan, steam_id
+        self.message: discord.Message | None = None
+        likely = plan["likely"]
+        self.add.label = f"Add about {games_text(likely)}" if likely else f"Check {games_text(len(plan['appids']))}"
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(content=bot.command_refs(
+                    "This preview has expired. Nothing was added. Run `/steam import` again."), view=None)
+            except discord.HTTPException:
+                pass
+
+    @ui.button(style=discord.ButtonStyle.primary)
+    async def add(self, interaction: discord.Interaction, _button: ui.Button):
+        # Checked again: another import may have started, or they may have linked another account since the preview
+        self.stop()
+        gid, user = interaction.guild_id, interaction.user
+
+        async def show(text: str, view: ui.View | None = None):
+            await interaction.response.edit_message(content=bot.command_refs(text), view=view)
+
+        state = import_state(gid, user.id)
+        if state:
+            return await show(*state)
+        if bot.db.steam_accounts().get(user.id) != self.steam_id:
+            return await show(NOT_LINKED)
+        import_id = bot.db.create_import(gid, user.id, user.display_name, "running", self.plan, int(time.time()))
+        bot.run_in_background(import_id, import_progress(interaction))
+        bot._replies[import_id] = interaction
+        await show(import_text(bot.db.get_import(import_id)))
+
+    @ui.button(label="Cancel")
+    async def cancel(self, interaction: discord.Interaction, _button: ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled. Nothing was added.", view=None)
+
+
+@steam.command(name="import", description="Add the games in your own Steam library that fit the catalog")
+@app_commands.describe(profile="Your Steam profile link or SteamID (empty: the account you signed in with)")
+async def steam_import(interaction: discord.Interaction, profile: str | None = None):
+    await interaction.response.defer(ephemeral=True)
+    text, view = await import_reply(interaction.guild_id, interaction.user.id, profile)
+    message = await interaction.followup.send(bot.command_refs(text), view=view or discord.utils.MISSING,
+                                              ephemeral=True, wait=True)
+    if isinstance(view, ImportPreview):
+        view.message = message
+
+
+async def import_reply(guild_id: int, user_id: int, profile: str | None) -> tuple[str, ui.View | None]:
+    """What /steam import answers. It only looks: nothing is added before "Add" is pressed."""
+    try:
+        steam_id, problem = await own_steam_id(user_id, profile)
+        state = import_state(guild_id, user_id)
+        # How their import is going or went is shown even when they couldn't start a new one
+        if state and (not problem or not profile):
+            return state
+        if problem:
+            return problem, None
+        plan = await bot.plan_import(guild_id, steam_id)
+    except sources.SteamDown:
+        return STEAM_IS_DOWN, None
+    if plan is None:
+        return PRIVATE_LIBRARY, None
+    if not plan["appids"]:
+        return (f"Nothing new to add: {plan['known']} of the {games_text(plan['library'])} in your library "
+                "are already in the catalog, and the rest don't fit it."), None
+    return plan_text(plan), ImportPreview(plan, steam_id)
+
+
+async def import_autocomplete(interaction: discord.Interaction, current: str) -> list[Choice]:
+    mine = None if is_server_admin(interaction) else interaction.user.id
+    names = [(f"{i['user_name'] or 'Someone who left'}, {datetime.fromtimestamp(i['started_at']):%d %b %Y}: "
+              f"{games_text(i['added'])} (#{i['id']})", i["id"])
+             for i in bot.db.imports(interaction.guild_id, mine)
+             if i["status"] == "running" or (i["status"] in ("stopped", "done") and i["added"])]
+    return [Choice(name=name[:100], value=str(i)) for name, i in names if current.lower() in name.lower()][:25]
+
+
+@steam.command(name="undo", description="Remove the games a Steam import added (your own; admins can undo any)")
+@app_commands.describe(which="The import to undo (empty: your latest one)")
+@app_commands.autocomplete(which=import_autocomplete)
+async def steam_undo(interaction: discord.Interaction, which: str | None = None):
+    if which:
+        import_id = int(which) if which.isdecimal() and len(which) < 10 else None
+    else:
+        import_id = next((i["id"] for i in bot.db.imports(interaction.guild_id, interaction.user.id)
+                          if i["status"] in ("running", "stopped", "done")), None)
+    if import_id is None:
+        text = "Pick the import from the list." if which else "You have no Steam import to undo here."
+        return await interaction.response.send_message(text, ephemeral=True)
+    text = undo_import(interaction.guild_id, interaction.user.id, is_server_admin(interaction), import_id)
+    await interaction.response.send_message(text, ephemeral=True)
+    await tell_undone(import_id, interaction.user.id, interaction.user.display_name)
+
+
 # -- /setup: each server's own channels and admins (guilds.py) -----------------
 
 setup = app_commands.Group(name="setup", description="Pick the channels the bot reads and posts in, and its admins",
@@ -2200,6 +2716,11 @@ def mention_channel(channel_id: int | None) -> str:
     return f"<#{channel_id}>" if channel_id else "off"
 
 
+def post_place(guild: discord.Guild, kind: str) -> str:
+    channel = bot.post_channel(guild, kind)
+    return channel.mention if channel else "off"
+
+
 def setup_summary(guild: discord.Guild) -> str:
     s, gid = bot.settings, guild.id
     watched = s.watch_channels(gid)
@@ -2208,8 +2729,7 @@ def setup_summary(guild: discord.Guild) -> str:
              "**Game links from:** " + (" ".join(map(mention_channel, watched)) or "no channels yet: use `/setup watch`"),
              "**Also reads:** " + (" ".join(map(mention_channel, sorted(extra))) or "nothing else")]
     for key, label in POSTS.items():
-        channel = bot.post_channel(guild, key)
-        lines.append(f"**{label}:** " + (channel.mention if channel else "off"))
+        lines.append(f"**{label}:** {post_place(guild, key)}")
     admins = s.admins(gid)
     lines.append("**Admins:** " + (" ".join(f"<@{u}>" for u in sorted(admins)) if admins
                                    else "everyone with Manage Messages"))
@@ -2255,7 +2775,7 @@ async def setup_post(interaction: discord.Interaction, kind: str, channel: disco
     bot.settings.set_post_channel(interaction.guild_id, kind, None if default else channel.id if channel else 0)
     now = bot.post_channel(interaction.guild, kind)
     note = ("\n-# Only big updates are posted there, now and then." if kind == "updates" and now else "")
-    await interaction.response.send_message(f"**{POSTS[kind]}:** " + (now.mention if now else "off") + note,
+    await interaction.response.send_message(f"**{POSTS[kind]}:** " + post_place(interaction.guild, kind) + note,
                                             ephemeral=True)
 
 

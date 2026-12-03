@@ -22,6 +22,8 @@ A Discord bot that watches your server for **Steam store links** and **Instagram
 | `/random` | Pick a game for tonight (weighted toward games more people want). Has a reroll button. |
 | `/add` | Add a Steam game by name or link without posting it. |
 | `/link` | Tell the bot which Steam game a reel is about. |
+| `/steam import` | Add the games in **your own** Steam library that fit the catalog. See [Adding your Steam library](#adding-your-steam-library). |
+| `/steam undo` | Remove the games a Steam import added. You can undo your own imports, admins any of the server's. |
 | `/status` | Mark a game as Want to play / Playing / Played / Dropped. |
 | `/tag` | Add your own tags, e.g. `horror, party, 4 players`. |
 | `/genres` | See the genres and tags in your catalog. |
@@ -39,7 +41,20 @@ A Discord bot that watches your server for **Steam store links** and **Instagram
 | `/setup country` | Show Steam prices in your country's currency, e.g. `dk` or `us`. Leave it empty to go back to the default. |
 | `/setup timezone` | The time zone #GOTG and the weekly deals post in, e.g. `Europe/Copenhagen`. Start typing a city to pick one. |
 
-Everyone can use `/catalog`, `/random` and `/link`. All other commands are only for the server's admins, and regular members don't see them. A server's admins are the ones picked with `/setup admin`; on the home server (`GUILD_ID`) it's `ADMIN_IDS` in `.env` until you pick some. With no admins picked, mods (Manage Messages permission) can use them.
+Everyone can use `/catalog`, `/random`, `/link` and `/steam`. All other commands are only for the server's admins, and regular members don't see them. A server's admins are the ones picked with `/setup admin`; on the home server (`GUILD_ID`) it's `ADMIN_IDS` in `.env` until you pick some. With no admins picked, mods (Manage Messages permission) can use them.
+
+### Adding your Steam library
+
+`/steam import` adds the games in your Steam library to the server's catalog. All its replies are private, and nothing is posted in the channel.
+
+- **Only your own account.** It has to be the Steam account your Discord sign-in shows: connect Steam in Discord (User Settings → Connections), then sign in to `/catalog`. `profile` can stay empty. If you fill it in (a `steamcommunity.com/id/…` or `/profiles/…` link, or a 17-digit SteamID), it must be that same account. A typed profile is never saved and never links an account. **Game details** must be public in Steam's privacy settings, and the bot needs `STEAM_API_KEY`.
+- **A preview first.** It shows about how many games can be added, and nothing happens until you press **Add**. The import starts then, and goes on while you're offline.
+- **What going on covers.** Only the games on the list from when you pressed **Add**. Going on with an import that stopped can't add anything else, even if you link another Steam account in between.
+- **The usual rules.** Every game gets the same checks as a posted link, and games let in with `/allow` skip them. A quick check of 50 games at a time skips most of the rest. The others are looked up one by one with a pause in between, to stay within Steam's limits, so a big library can take 15 minutes or more. Games already in the catalog stay as they are.
+- **What it doesn't do.** An import doesn't mark games as wanted or owned (owned games and hours still come from the sign-in). Imported games show who added them, but they're listed after the games people posted in "Newest added" (and among games equally wanted in "Most wanted"), they don't count toward Top scouts, the games someone added on their profile or any achievement, they aren't in the weekly deals or `/random` until someone wants them, and they aren't in the Played rule post. Playing one still marks you as playing it and counts your hours, but doesn't mark you as wanting to play it. #GOTG can pick them.
+- **Limits.** Each server has one import running at a time, and each person can start one a day there. If it stopped early (Steam stopped answering, or the bot restarted) or Steam didn't answer for some games, run `/steam import` and press **Continue** at any time. A day after it started, you can also drop the games that are left, to start a new import. Imports needed an admin's approval from 2 to 3 December 2026; requests from then don't count.
+- **Progress and results.** Discord lets the bot update its reply for 15 minutes. After that the import goes on, and `/steam import` shows how far it is or how it went.
+- **Undo.** The button under the result or `/steam undo` removes the games that import added, also while it's still running. Games people have since wanted, rated, played, posted or changed stay, and so do games let in with `/allow`. You can undo your own imports, and admins any of the server's. When an admin undoes yours, your private reply says so if Discord still lets the bot change it (for about 15 minutes, if the bot hasn't restarted), and otherwise you get one DM. With DMs closed, `/steam import` shows it.
 
 ### More than one server
 
@@ -68,6 +83,7 @@ Copy `.env.example` to `.env` and fill in:
 - `TIMEZONE`: the home server's time zone for #GOTG and the weekly deals, e.g. `Europe/Copenhagen`. Without it they go by UTC, whatever the computer's own clock says.
 - `PRESENCE_INTENT` (optional, default `true`): set it to `false` to run without Discord's Presence intent, for example if Discord's review turns it down (switch it off in the portal too). The bot then sees who's playing only through Steam, for people who linked it, and the catalog shows no online status.
 - `STEAM_API_KEY` (optional): a free key from <https://steamcommunity.com/dev/apikey>. Ratings of played games get a green "played" badge when the bot has seen that person playing the game in Discord; with this key, the badge also shows their Steam hours (including play from before the bot existed). That works for people who linked Steam to their Discord account and have **Game details** set to public in Steam's privacy settings. The catalog reads the linked Steam account when they sign in, and the hours are refreshed every 2 hours. The bot also notices refunds: when a catalog game disappears from someone's Steam library after less than 2 hours of play (Steam's refund limit), it marks them as having refunded it ("Undo my refund" in the status menu takes it back).
+- `TOPGG_TOKEN` (optional): the bot's token from its [top.gg](https://top.gg) dashboard. The bot then tells top.gg how many servers it's in (and nothing else), so the listing shows the number: within a minute of starting or of being added or removed, and every 6 hours. If top.gg turns the token down, the log says so and the bot stops trying until it restarts.
 - `DISCORD_CLIENT_SECRET`: from **OAuth2 → Reset Secret**. It lets people click "I want to play" in `/catalog`. Discord asks each person once to let the app see their username. The portal's OAuth2 **Redirects** must also contain `https://127.0.0.1`, which is a placeholder Activities require.
 
 ### 3. Turn on the catalog Activity

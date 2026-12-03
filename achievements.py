@@ -9,6 +9,7 @@ TIER_COLORS = {"bronze": "#c47f3a", "silver": "#b8c0cc", "gold": "#f0b232"}
 TITLE_COLOR = "#f04747"  # the Biggest refunder title: the one badge that can be taken from you
 SECRET_COLOR = "#80848e"  # a secret one, as shown to people who haven't unlocked it themselves
 ROMAN = ("I", "II", "III")
+NOT_IMPORTED = "e.import_id IS NULL"  # games from a /steam import count toward no achievement
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,8 @@ TITLE = Achievement("biggest_refunder", "Biggest refunder", "receipt-refund",
 
 def values(conn, bot_id: int | None, guild_id: int) -> dict[int, dict[str, int]]:
     """Each person's number for every achievement in one server: user id -> {achievement key -> value}.
-    Only that server's games count, and Steam libraries and hours only for people in it."""
+    Only that server's games count, and Steam libraries and hours only for people in it. Games from a /steam import
+    count for nothing: one import would hand out most achievements at once."""
     out: dict[int, dict[str, int]] = {}
 
     def put(key, rows):
@@ -66,10 +68,11 @@ def values(conn, bot_id: int | None, guild_id: int) -> dict[int, dict[str, int]]
     appid = "CAST(substr(e.key, 7) AS INTEGER)"  # "steam:123" -> 123
     # Steam data of the server's own people, for the server's own Steam games
     steam = (f"JOIN entries e ON e.key LIKE 'steam:%' AND {appid} = {{t}}.appid AND e.guild_id = ? "
-             "JOIN guild_members m ON m.guild_id = e.guild_id AND m.user_id = {t}.user_id")
-    in_guild = "JOIN entries e ON e.id = {t}.entry_id AND e.guild_id = ?"  # tables of one game each
+             f"AND {NOT_IMPORTED} JOIN guild_members m ON m.guild_id = e.guild_id AND m.user_id = {{t}}.user_id")
+    in_guild = f"JOIN entries e ON e.id = {{t}}.entry_id AND e.guild_id = ? AND {NOT_IMPORTED}"  # tables of one game each
     put("explorer", conn.execute("SELECT added_by, COUNT(*) FROM entries e WHERE guild_id = ? AND kind != 'instagram' "
-                                 "AND added_by IS NOT NULL AND added_by != ? GROUP BY added_by", (guild_id, bot_id or 0)))
+                                 f"AND added_by IS NOT NULL AND added_by != ? AND {NOT_IMPORTED} "
+                                 "GROUP BY added_by", (guild_id, bot_id or 0)))
     # Played: Steam hours, time the bot saw them playing in Discord, or just seen playing it
     put("friendslopper", conn.execute(f"""
         SELECT user_id, COUNT(DISTINCT entry_id) FROM (
@@ -85,15 +88,15 @@ def values(conn, bot_id: int | None, guild_id: int) -> dict[int, dict[str, int]]
                                     "GROUP BY o.user_id", g))
     put("first_refund", conn.execute(f"SELECT r.user_id, COUNT(*) FROM refunds r {in_guild.format(t='r')} "
                                      "GROUP BY r.user_id", g))
-    put("trendsetter", conn.execute("""
+    put("trendsetter", conn.execute(f"""
         SELECT e.added_by, MAX((SELECT COUNT(*) FROM interest i WHERE i.entry_id = e.id)) FROM entries e
-        WHERE e.guild_id = ? AND e.added_by IS NOT NULL GROUP BY e.added_by""", g))
+        WHERE e.guild_id = ? AND e.added_by IS NOT NULL AND {NOT_IMPORTED} GROUP BY e.added_by""", g))
     put("tough_crowd", conn.execute(f"SELECT r.user_id, COUNT(*) FROM ratings r {in_guild.format(t='r')} "
                                     "WHERE r.stars = 1 GROUP BY r.user_id", g))
     put("buyers_remorse", conn.execute(f"SELECT r.user_id, COUNT(*) FROM refunds r {in_guild.format(t='r')} "
                                        "WHERE e.added_by = r.user_id GROUP BY r.user_id", g))
-    put("early_bird", conn.execute("SELECT added_by, COUNT(*) FROM entries WHERE guild_id = ? AND release_ts IS NOT NULL "
-                                   "AND added_at < release_ts GROUP BY added_by", g))
+    put("early_bird", conn.execute("SELECT added_by, COUNT(*) FROM entries e WHERE guild_id = ? AND release_ts IS NOT NULL "
+                                   f"AND added_at < release_ts AND {NOT_IMPORTED} GROUP BY added_by", g))
     put("easy_to_please", conn.execute(f"SELECT r.user_id, COUNT(*) FROM ratings r {in_guild.format(t='r')} "
                                        "WHERE r.stars = 5 GROUP BY r.user_id", g))
     put("wishlist_warrior", conn.execute(f"SELECT i.user_id, COUNT(*) FROM interest i {in_guild.format(t='i')} "
@@ -109,8 +112,8 @@ def refund_counts(conn, guild_id: int) -> list[tuple[int, int, int]]:
     """(user id, refunds of the server's games, when they made their latest one), most refunds first; ties: whoever
     got there first."""
     return conn.execute("SELECT r.user_id, COUNT(*), MAX(r.at) FROM refunds r JOIN entries e ON e.id = r.entry_id "
-                        "WHERE e.guild_id = ? GROUP BY r.user_id ORDER BY COUNT(*) DESC, MAX(r.at) ASC",
-                        (guild_id,)).fetchall()
+                        f"WHERE e.guild_id = ? AND {NOT_IMPORTED} GROUP BY r.user_id "
+                        "ORDER BY COUNT(*) DESC, MAX(r.at) ASC", (guild_id,)).fetchall()
 
 
 def sync(db, bot_id: int | None, guild_id: int, *, silent: bool) -> None:

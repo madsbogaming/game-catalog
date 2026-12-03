@@ -40,5 +40,22 @@ class FilledInSafely(unittest.TestCase):
         self.assertEqual(script_value(page, "CONFIG")["guildName"], '<b>"x\\</title>')
 
 
+
+class ImportedGames(unittest.TestCase):
+    """The page knows which games came from a /steam import, to list them last in "Newest added" and leave them out of
+    Top scouts and profiles' added count (templates/catalog.html)."""
+
+    def test_flagged_in_the_page_data(self):
+        page = render_catalog([{**GAME, "import_id": 3}, {**GAME, "id": 2, "import_id": None}, {**GAME, "id": 4}],
+                              "Server", users={})
+        self.assertEqual([d["imported"] for d in script_value(page, "DATA")], [True, False, False])
+
+    def test_the_page_uses_it(self):
+        page = render_catalog([GAME], "Server", users={})
+        self.assertIn("newest: (a, b) => importedLast(a, b) || b.added_at - a.added_at", page)
+        self.assertIn("e.added_by === id && !e.imported", page)
+        self.assertIn("e.added_by !== CONFIG.clientId && !e.imported", page)
+
+
 if __name__ == "__main__":
     unittest.main()
